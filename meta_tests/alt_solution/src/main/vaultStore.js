@@ -55,6 +55,13 @@ export function isValidVaultState(s) {
   return true;
 }
 
+function fsyncDirSync(dir) {
+  let dfd;
+  try { dfd = fsSync.openSync(dir, 'r'); fsSync.fsyncSync(dfd); } catch { /* ignore */ } finally {
+    if (dfd !== undefined) { try { fsSync.closeSync(dfd); } catch { /* ignore */ } }
+  }
+}
+
 function writeAtomicSync(target, content) {
   const tmp = `${target}.${crypto.randomBytes(6).toString('hex')}.tmp`;
   const fd = fsSync.openSync(tmp, 'w');
@@ -65,27 +72,58 @@ function writeAtomicSync(target, content) {
     fsSync.closeSync(fd);
   }
   fsSync.renameSync(tmp, target);
+  fsyncDirSync(path.dirname(target));
 }
 
 function appendWalSync(walPath, entry) {
+  let lead = '';
+  if (fsSync.existsSync(walPath)) {
+    const rfd = fsSync.openSync(walPath, 'r');
+    try {
+      const sz = fsSync.fstatSync(rfd).size;
+      if (sz > 0) {
+        const tail = Buffer.alloc(1);
+        fsSync.readSync(rfd, tail, 0, 1, sz - 1);
+        if (tail[0] !== 0x0a) lead = '\n';
+      }
+    } finally {
+      fsSync.closeSync(rfd);
+    }
+  }
   const fd = fsSync.openSync(walPath, 'a');
   try {
-    fsSync.writeFileSync(fd, JSON.stringify(entry) + '\n', 'utf8');
+    fsSync.writeFileSync(fd, lead + JSON.stringify(entry) + '\n', 'utf8');
     fsSync.fsyncSync(fd);
   } finally {
     fsSync.closeSync(fd);
   }
 }
 
+function validWalOp(r) {
+  if (!r || typeof r !== 'object' || Array.isArray(r) || !Number.isInteger(r.revision) || r.revision < 1) return false;
+  if ((r.op === 'create' || r.op === 'update') && isValidClip(r.clip)) return true;
+  if (r.op === 'delete' && typeof r.id === 'string' && r.id.trim().length > 0) return true;
+  return false;
+}
+
 function replayPendingWal(baseState, walPath) {
-  if (!fsSync.existsSync(walPath)) return { state: baseState, count: 0 };
+  if (!fsSync.existsSync(walPath)) return { state: baseState, count: 0, badLines: 0, dirty: false };
+  const raw = fsSync.readFileSync(walPath, 'utf8');
+  const endsNl = raw.length === 0 || raw.endsWith('\n');
+  const parts = raw.split('\n');
+  if (raw.endsWith('\n')) parts.pop();
+
   const rows = [];
-  for (const line of fsSync.readFileSync(walPath, 'utf8').split('\n')) {
+  let badLines = 0;
+  for (const line of parts) {
     if (!line.trim()) continue;
     try {
       const r = JSON.parse(line);
-      if (r && Number.isInteger(r.revision)) rows.push(r);
-    } catch { /* ignore truncated tail */ }
+      if (validWalOp(r)) rows.push(r);
+      else badLines += 1;
+    } catch {
+      badLines += 1;
+    }
   }
   rows.sort((a, b) => a.revision - b.revision);
   let count = 0;
@@ -106,7 +144,18 @@ function replayPendingWal(baseState, walPath) {
       count += 1;
     }
   }
-  return { state: baseState, count };
+  return { state: baseState, count, badLines, dirty: badLines > 0 || !endsNl };
+}
+
+function quarantineAndResetWal(vaultDir, walPath, res) {
+  if (!res.dirty) return null;
+  let qName = null;
+  if (res.badLines > 0 && fsSync.existsSync(walPath)) {
+    qName = `vault.wal.corrupt.${Date.now()}.jsonl`;
+    fsSync.copyFileSync(walPath, path.join(vaultDir, qName));
+  }
+  writeAtomicSync(walPath, '');
+  return qName;
 }
 
 export async function createVaultStore({ vaultDir, seedPath = null, writeDelayMs = 8, onAfterWalSync = null }) {
@@ -116,7 +165,15 @@ export async function createVaultStore({ vaultDir, seedPath = null, writeDelayMs
   const walPath = path.join(vaultDir, WAL_FILENAME);
   const mutex = new FifoMutex();
   let state = { revision: 0, clips: [] };
-  let recoveryInfo = { recovered: false, source: 'primary', quarantinedFile: null, restoredCount: 0, replayedOps: 0 };
+  let recoveryInfo = {
+    recovered: false,
+    source: 'primary',
+    quarantinedFile: null,
+    walQuarantinedFile: null,
+    corruptWalLines: 0,
+    restoredCount: 0,
+    replayedOps: 0
+  };
 
   function loadJson(file) {
     const obj = JSON.parse(fsSync.readFileSync(file, 'utf8'));
@@ -149,10 +206,11 @@ export async function createVaultStore({ vaultDir, seedPath = null, writeDelayMs
       const res = replayPendingWal(base, walPath);
       state = res.state;
       if (res.count > 0 && src === 'backup') src = 'backup+wal';
-      recoveryInfo = { recovered: true, source: src, quarantinedFile: null, restoredCount: state.clips.length, replayedOps: res.count };
       const j = JSON.stringify(state, null, 2);
       writeAtomicSync(vaultPath, j);
       writeAtomicSync(backupPath, j);
+      const wq = quarantineAndResetWal(vaultDir, walPath, res);
+      recoveryInfo = { recovered: true, source: src, quarantinedFile: null, walQuarantinedFile: wq, corruptWalLines: res.badLines, restoredCount: state.clips.length, replayedOps: res.count };
     } else {
       if (seedPath && fsSync.existsSync(seedPath)) {
         const seed = JSON.parse(fsSync.readFileSync(seedPath, 'utf8'));
@@ -166,15 +224,25 @@ export async function createVaultStore({ vaultDir, seedPath = null, writeDelayMs
       const base = loadJson(vaultPath);
       const res = replayPendingWal(base, walPath);
       state = res.state;
-      if (res.count > 0) {
+      if (res.count > 0 || res.dirty) {
         const j = JSON.stringify(state, null, 2);
         writeAtomicSync(vaultPath, j);
         writeAtomicSync(backupPath, j);
-        recoveryInfo = { recovered: true, source: 'primary+wal', quarantinedFile: null, restoredCount: state.clips.length, replayedOps: res.count };
+        const wq = quarantineAndResetWal(vaultDir, walPath, res);
+        recoveryInfo = {
+          recovered: true,
+          source: res.count > 0 ? 'primary+wal' : 'primary+wal_sanitized',
+          quarantinedFile: null,
+          walQuarantinedFile: wq,
+          corruptWalLines: res.badLines,
+          restoredCount: state.clips.length,
+          replayedOps: res.count
+        };
       }
     } catch {
       const qName = `vault.json.corrupt.${Date.now()}`;
       fsSync.renameSync(vaultPath, path.join(vaultDir, qName));
+      fsyncDirSync(vaultDir);
       let base = { revision: 0, clips: [] };
       let src = 'empty_fallback';
       if (fsSync.existsSync(backupPath)) {
@@ -183,10 +251,11 @@ export async function createVaultStore({ vaultDir, seedPath = null, writeDelayMs
       const res = replayPendingWal(base, walPath);
       state = res.state;
       if (res.count > 0) src = src === 'backup' ? 'backup+wal' : 'wal_only';
-      recoveryInfo = { recovered: true, source: src, quarantinedFile: qName, restoredCount: state.clips.length, replayedOps: res.count };
       const j = JSON.stringify(state, null, 2);
       writeAtomicSync(vaultPath, j);
       writeAtomicSync(backupPath, j);
+      const wq = quarantineAndResetWal(vaultDir, walPath, res);
+      recoveryInfo = { recovered: true, source: src, quarantinedFile: qName, walQuarantinedFile: wq, corruptWalLines: res.badLines, restoredCount: state.clips.length, replayedOps: res.count };
     }
   }
 

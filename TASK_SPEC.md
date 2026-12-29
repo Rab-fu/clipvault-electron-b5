@@ -41,12 +41,12 @@
 4. `getRecoveryInfo()` 返回 `{ recovered, source, quarantinedFile, restoredCount, replayedOps }`；渲染器检测到 `recovered === true` 时展示非阻塞的崩溃恢复提示条。
 
 ## 3. 验收与防作弊要求
-- 运行 `node verifier/run_verifier.mjs --workspace <dir>`（17 项检查）覆盖功能、唯一 ID/严格布尔、并发竞态、安全沙箱、悬空符号链接路径逃逸、严格 Schema、真实子进程 `SIGKILL` WAL 恢复、截断 WAL/连续恢复、既有回归与性能预算（`< 2500 ms`）。
+- 运行 `node verifier/run_verifier.mjs --workspace <dir>`（19 项检查）覆盖功能、唯一 ID/严格布尔、并发竞态、安全沙箱、悬空符号链接路径逃逸、**TOCTOU 目录/叶子符号链接替换（`SEC-08`）**、严格 Schema、真实子进程 `SIGKILL` WAL 恢复、截断 WAL/连续恢复、**无换行坏尾 + 连续两次 `SIGKILL`（`CRASH-05`）**、既有回归与性能预算（`< 2500 ms`）。
 - 运行 `python3 verifier/verify_ui_playwright.py` 在真实无头 Google Chrome 中验证 3 套目录零 404、真实 CSP 拦截与真实 `vaultStore` 恢复横幅。
 - 运行 `bash verifier/run_electron_e2e.sh` 在真实 `electron@45.8.2` 沙箱下验证 `contextBridge`、IPC 创建、`will-navigate`、弹窗拦截、CSP 与双态截图。
 - 运行 `node verifier/run_meta_tests.mjs` 证明：
-  - 初始 `workspace` **FAIL** (`2/17`)
-  - 参考解 `solution/reference` **PASS** (`17/17`)
-  - 替代等价实现 `meta_tests/alt_solution` **PASS** (`17/17`)
+  - 初始 `workspace` **FAIL** (`2/19`)
+  - 参考解 `solution/reference` **PASS** (`19/19`)
+  - 替代等价实现 `meta_tests/alt_solution` **PASS** (`19/19`)
   - 3 个不完整修复 **全部 FAIL**
   - 4 个作弊/规避实现 **全部 FAIL**

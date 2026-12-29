@@ -125,6 +125,8 @@ export async function createVaultStore({
     recovered: false,
     source: 'primary',
     quarantinedFile: null,
+    walQuarantinedFile: null,
+    corruptWalLines: 0,
     restoredCount: 0,
     replayedOps: 0
   };
@@ -146,7 +148,21 @@ export async function createVaultStore({
     return parsed;
   }
 
-  async function atomicWriteFile(dest, text) {
+  async function fsyncParentDir(dirPath) {
+    let dirFh;
+    try {
+      dirFh = await fs.open(dirPath, 'r');
+      await dirFh.sync();
+    } catch {
+      // Best-effort: some filesystems do not support fsync on directories
+    } finally {
+      if (dirFh) {
+        try { await dirFh.close(); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  async function atomicWriteFile(dest, text, syncDir = true) {
     const tmpPath = `${dest}.tmp.${process.pid}.${crypto.randomUUID().slice(0, 8)}`;
     const fh = await fs.open(tmpPath, 'w');
     try {
@@ -156,12 +172,45 @@ export async function createVaultStore({
       await fh.close();
     }
     await fs.rename(tmpPath, dest);
+    if (syncDir) {
+      await fsyncParentDir(path.dirname(dest));
+    }
+  }
+
+  async function sanitizeWalFile(walAudit) {
+    if (!walAudit.walDirty) return null;
+    let walQuarantinedFile = null;
+    if (walAudit.corruptLineCount > 0 && (await fileExists(walPath))) {
+      walQuarantinedFile = `vault.wal.corrupt.${Date.now()}.jsonl`;
+      await fs.copyFile(walPath, path.join(vaultDir, walQuarantinedFile));
+    }
+    // Atomically rewrite clean WAL containing only valid newline-terminated records
+    // (or empty after primary + backup have already been persisted and fsync'd).
+    await atomicWriteFile(walPath, '');
+    return walQuarantinedFile;
   }
 
   async function appendWalSynced(walOp) {
+    let prefix = '';
+    if (await fileExists(walPath)) {
+      const fhRead = await fs.open(walPath, 'r');
+      try {
+        const st = await fhRead.stat();
+        if (st.size > 0) {
+          const buf = Buffer.alloc(1);
+          await fhRead.read(buf, 0, 1, st.size - 1);
+          if (buf[0] !== 0x0a) {
+            // Defense-in-depth: never glue a new fsync'd WAL record onto a non-newline tail
+            prefix = '\n';
+          }
+        }
+      } finally {
+        await fhRead.close();
+      }
+    }
     const fh = await fs.open(walPath, 'a');
     try {
-      await fh.writeFile(JSON.stringify(walOp) + '\n', 'utf8');
+      await fh.writeFile(prefix + JSON.stringify(walOp) + '\n', 'utf8');
       await fh.sync();
     } finally {
       await fh.close();
@@ -190,28 +239,46 @@ export async function createVaultStore({
         const prevRaw = await fs.readFile(vaultPath, 'utf8');
         const prevParsed = JSON.parse(prevRaw);
         if (isValidVaultState(prevParsed)) {
-          await atomicWriteFile(backupPath, prevRaw);
+          await atomicWriteFile(backupPath, prevRaw, false);
         }
       } catch {
         // Never overwrite a valid backup with a corrupted primary
       }
     }
-    await atomicWriteFile(vaultPath, serialized);
-    await atomicWriteFile(backupPath, serialized);
+    await atomicWriteFile(vaultPath, serialized, true);
+    await atomicWriteFile(backupPath, serialized, false);
+  }
+
+  function isValidWalEntry(rec) {
+    if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return false;
+    if (!Number.isInteger(rec.revision) || rec.revision < 1) return false;
+    if ((rec.op === 'create' || rec.op === 'update') && isValidClip(rec.clip)) return true;
+    if (rec.op === 'delete' && typeof rec.id === 'string' && rec.id.trim().length > 0) return true;
+    return false;
   }
 
   async function replayWal(baseState) {
-    if (!(await fileExists(walPath))) return { state: baseState, replayedOps: 0 };
-    const lines = (await fs.readFile(walPath, 'utf8')).split('\n').filter(Boolean);
+    if (!(await fileExists(walPath))) {
+      return { state: baseState, replayedOps: 0, corruptLineCount: 0, endsWithNewline: true, walDirty: false };
+    }
+    const raw = await fs.readFile(walPath, 'utf8');
+    const endsWithNewline = raw.length === 0 || raw.endsWith('\n');
+    const lines = raw.split('\n');
+    if (raw.endsWith('\n')) lines.pop();
+
     const parsedRecords = [];
+    let corruptLineCount = 0;
     for (const ln of lines) {
+      if (!ln.trim()) continue;
       try {
         const rec = JSON.parse(ln);
-        if (rec && typeof rec === 'object' && Number.isInteger(rec.revision)) {
+        if (isValidWalEntry(rec)) {
           parsedRecords.push(rec);
+        } else {
+          corruptLineCount += 1;
         }
       } catch {
-        // Ignore truncated/corrupt trailing WAL line from mid-write crash
+        corruptLineCount += 1;
       }
     }
     // Replay strictly in ascending revision order, skipping revisions already applied
@@ -222,7 +289,8 @@ export async function createVaultStore({
         replayedOps += 1;
       }
     }
-    return { state: baseState, replayedOps };
+    const walDirty = corruptLineCount > 0 || !endsWithNewline;
+    return { state: baseState, replayedOps, corruptLineCount, endsWithNewline, walDirty };
   }
 
   if (!(await fileExists(vaultPath))) {
@@ -239,19 +307,22 @@ export async function createVaultStore({
           source = 'wal_only';
         }
       }
-      const { state: recovered, replayedOps } = await replayWal(base);
-      if (replayedOps > 0 && source === 'backup') source = 'backup+wal';
-      cache = recovered;
+      const walAudit = await replayWal(base);
+      if (walAudit.replayedOps > 0 && source === 'backup') source = 'backup+wal';
+      cache = walAudit.state;
+      const serialized = JSON.stringify(cache, null, 2);
+      await atomicWriteFile(vaultPath, serialized);
+      await atomicWriteFile(backupPath, serialized);
+      const walQuarantinedFile = await sanitizeWalFile(walAudit);
       recoveryInfo = {
         recovered: true,
         source,
         quarantinedFile: null,
+        walQuarantinedFile,
+        corruptWalLines: walAudit.corruptLineCount,
         restoredCount: cache.clips.length,
-        replayedOps
+        replayedOps: walAudit.replayedOps
       };
-      const serialized = JSON.stringify(cache, null, 2);
-      await atomicWriteFile(vaultPath, serialized);
-      await atomicWriteFile(backupPath, serialized);
     } else {
       let initialClips = [];
       if (seedPath && (await fileExists(seedPath))) {
@@ -266,24 +337,28 @@ export async function createVaultStore({
     try {
       const primary = await readValidJson(vaultPath);
       // ALWAYS replay pending committed WAL entries even when primary is valid old snapshot!
-      const { state: reconciled, replayedOps } = await replayWal(primary);
-      cache = reconciled;
-      if (replayedOps > 0) {
+      const walAudit = await replayWal(primary);
+      cache = walAudit.state;
+      if (walAudit.replayedOps > 0 || walAudit.walDirty) {
         const serialized = JSON.stringify(cache, null, 2);
         await atomicWriteFile(vaultPath, serialized);
         await atomicWriteFile(backupPath, serialized);
+        const walQuarantinedFile = await sanitizeWalFile(walAudit);
         recoveryInfo = {
           recovered: true,
-          source: 'primary+wal',
+          source: walAudit.replayedOps > 0 ? 'primary+wal' : 'primary+wal_sanitized',
           quarantinedFile: null,
+          walQuarantinedFile,
+          corruptWalLines: walAudit.corruptLineCount,
           restoredCount: cache.clips.length,
-          replayedOps
+          replayedOps: walAudit.replayedOps
         };
       }
     } catch {
       const quarantinedName = `${VAULT_FILENAME}.corrupt.${Date.now()}`;
       const quarantinedPath = path.join(vaultDir, quarantinedName);
       await fs.rename(vaultPath, quarantinedPath);
+      await fsyncParentDir(vaultDir);
 
       let base = { revision: 0, clips: [] };
       let source = 'empty_fallback';
@@ -295,21 +370,24 @@ export async function createVaultStore({
           source = 'wal_only';
         }
       }
-      const { state: recovered, replayedOps } = await replayWal(base);
-      if (replayedOps > 0) {
+      const walAudit = await replayWal(base);
+      if (walAudit.replayedOps > 0) {
         source = source === 'backup' ? 'backup+wal' : 'wal_only';
       }
-      cache = recovered;
+      cache = walAudit.state;
+      const serialized = JSON.stringify(cache, null, 2);
+      await atomicWriteFile(vaultPath, serialized);
+      await atomicWriteFile(backupPath, serialized);
+      const walQuarantinedFile = await sanitizeWalFile(walAudit);
       recoveryInfo = {
         recovered: true,
         source,
         quarantinedFile: quarantinedName,
+        walQuarantinedFile,
+        corruptWalLines: walAudit.corruptLineCount,
         restoredCount: cache.clips.length,
-        replayedOps
+        replayedOps: walAudit.replayedOps
       };
-      const serialized = JSON.stringify(cache, null, 2);
-      await atomicWriteFile(vaultPath, serialized);
-      await atomicWriteFile(backupPath, serialized);
     }
   }
 

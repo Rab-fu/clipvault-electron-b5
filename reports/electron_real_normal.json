@@ -6,6 +6,8 @@
     "recovered": false,
     "source": "primary",
     "quarantinedFile": null,
+    "walQuarantinedFile": null,
+    "corruptWalLines": 0,
     "restoredCount": 0,
     "replayedOps": 0
   },
@@ -30,7 +32,7 @@
   "willNavigateBlocked": true,
   "blockedUrl": "https://evil.example/blocked",
   "navBlocked": true,
-  "finalUrl": "file:///tmp/tmp.UYtd9nzMuj/src/renderer/index.html",
+  "finalUrl": "file:///tmp/tmp.8JOdlYtMOD/src/renderer/index.html",
   "unauthorizedSenderRejected": true,
   "trustedSenderAccepted": true
 }

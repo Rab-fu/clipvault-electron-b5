@@ -510,7 +510,167 @@ async function main() {
     }
   });
 
-  // 17. Performance budget: 50 concurrent writes + 100 searches < 2500 ms
+  // 17. v1.2 P0: Truncated WAL tail WITHOUT trailing newline + consecutive SIGKILL crashes
+  await runCheck('CRASH-05_wal_truncated_no_newline_double_crash', 'recovery', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'cv-wal-nonl-'));
+    const storeUrl = pathToFileURL(path.join(WS, 'src/main/vaultStore.js')).toString();
+
+    async function runCrashChild(id, title) {
+      const code = `
+        import { createVaultStore } from ${JSON.stringify(storeUrl)};
+        const s = await createVaultStore({ vaultDir: ${JSON.stringify(dir)}, writeDelayMs: 0 });
+        await s.createClip({ id: ${JSON.stringify(id)}, title: ${JSON.stringify(title)}, content: 'must survive SIGKILL' });
+      `;
+      await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, ['--input-type=module', '-e', code], {
+          env: { ...process.env, CLIPVAULT_CRASH_AFTER_WAL_SYNC: '1' },
+          stdio: ['ignore', 'pipe', 'pipe']
+        });
+        let seenWal = false;
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL');
+          reject(new Error('Child never emitted WAL_SYNCED hook'));
+        }, 3000);
+        child.stdout.on('data', (chunk) => {
+          if (chunk.toString().includes('WAL_SYNCED')) {
+            seenWal = true;
+            clearTimeout(timer);
+            child.kill('SIGKILL');
+          }
+        });
+        child.on('error', (err) => { clearTimeout(timer); reject(err); });
+        child.on('exit', (c, sig) => {
+          clearTimeout(timer);
+          if (seenWal) resolve();
+          else reject(new Error(`Child exited (code=${c}, signal=${sig}) before WAL_SYNCED`));
+        });
+      });
+    }
+
+    try {
+      const store1 = await createVaultStore({ vaultDir: dir, writeDelayMs: 0 });
+      await store1.createClip({ id: 'pre-1', title: 'Initial', content: 'baseline' });
+
+      // Inject truncated WAL tail WITH NO trailing newline (exact reviewer repro!)
+      const walPath = path.join(dir, WAL_FILENAME);
+      await fs.appendFile(walPath, '{"op":"create","rev', 'utf8');
+
+      // Restart #2 must detect, quarantine, and sanitize the truncated bad tail
+      const store2 = await createVaultStore({ vaultDir: dir, writeDelayMs: 0 });
+      const info2 = store2.getRecoveryInfo();
+      assert.equal(info2.recovered, true, 'Truncated WAL without newline must trigger recovery/sanitization');
+      assert.ok(info2.walQuarantinedFile && fsSync.existsSync(path.join(dir, info2.walQuarantinedFile)), 'Corrupt WAL tail must be quarantined');
+      const cleanedWal = fsSync.existsSync(walPath) ? await fs.readFile(walPath, 'utf8') : '';
+      assert.ok(cleanedWal === '' || cleanedWal.endsWith('\n'), 'WAL was not sanitized after startup recovery!');
+
+      // Second crash: real SIGKILL right after WAL fsync!
+      await runCrashChild('wal-after-trunc', 'Survived 2nd Crash');
+
+      // Restart #3 MUST recover wal-after-trunc (NOT glued to bad tail!)
+      const store3 = await createVaultStore({ vaultDir: dir, writeDelayMs: 0 });
+      const info3 = store3.getRecoveryInfo();
+      assert.equal(info3.recovered, true, 'Expected recovery after second SIGKILL');
+      assert.equal(info3.source, 'primary+wal');
+      assert.ok(info3.replayedOps >= 1);
+      const clips3 = (await store3.listClips('')).clips;
+      assert.ok(clips3.some((c) => c.id === 'pre-1'), 'Lost pre-1');
+      assert.ok(clips3.some((c) => c.id === 'wal-after-trunc'), 'Committed record lost after truncated no-newline WAL + SIGKILL!');
+
+      // Third crash: inject no-newline garbage DURING runtime (without intermediate restart), then SIGKILL write
+      await fs.appendFile(walPath, '{"op":"partial-mid-run', 'utf8');
+      await runCrashChild('wal-third-crash', 'Survived 3rd Crash');
+
+      const store4 = await createVaultStore({ vaultDir: dir, writeDelayMs: 0 });
+      const info4 = store4.getRecoveryInfo();
+      assert.equal(info4.recovered, true);
+      const clips4 = (await store4.listClips('')).clips;
+      assert.equal(clips4.length, 3, `Expected 3 clips after consecutive crashes, got ${clips4.length}`);
+      assert.ok(clips4.some((c) => c.id === 'wal-third-crash'), 'Lost record glued to mid-run no-newline tail!');
+
+      // Restart #5 must be idempotent
+      const store5 = await createVaultStore({ vaultDir: dir, writeDelayMs: 0 });
+      assert.equal((await store5.listClips('')).clips.length, 3, 'Duplicate replay after consecutive recovery!');
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  // 18. v1.2 P1: TOCTOU race — swap directory / leaf with symlink between validation and write
+  await runCheck('SEC-08_export_toctou_dir_and_leaf_symlink_swap_blocked', 'security', async () => {
+    const baseTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'cv-toctou-'));
+    try {
+      const root = path.join(baseTmp, 'exports');
+      const evil = path.join(baseTmp, 'evil_outside');
+      const vaultDir = path.join(baseTmp, 'vault');
+      await fs.mkdir(path.join(root, 'sub'), { recursive: true });
+      await fs.mkdir(evil, { recursive: true });
+
+      const store = await createVaultStore({ vaultDir, writeDelayMs: 0 });
+      await store.createClip({ id: 's-1', title: 'Secret', content: 'top-secret-export' });
+
+      // Subtest A: swap `exports/sub` -> symlink to `evil` AFTER validation, BEFORE pinned open
+      const ipcA = makeMockIpcMain();
+      registerIpcHandlers({
+        ipcMain: ipcA,
+        store,
+        exportRootDir: root,
+        trustedOriginUrl: TRUSTED_RENDERER_URL,
+        onBeforeExportWrite: ({ stage }) => {
+          if (stage === 'after_validate') {
+            fsSync.rmSync(path.join(root, 'sub'), { recursive: true, force: true });
+            fsSync.symlinkSync(evil, path.join(root, 'sub'));
+          }
+        }
+      });
+      const resA = await ipcA.invoke('clip:export', trustedEvent, { filename: 'sub/escaped_a.json' });
+      assert.equal(resA.ok, false, 'TOCTOU directory swap after_validate allowed export!');
+      assert.equal(resA.error?.code, 'PATH_ESCAPE');
+      assert.equal(fsSync.existsSync(path.join(evil, 'escaped_a.json')), false, 'File escaped outside root (after_validate)!');
+
+      // Reset clean `exports/sub`
+      fsSync.unlinkSync(path.join(root, 'sub'));
+      fsSync.mkdirSync(path.join(root, 'sub'), { recursive: true });
+
+      // Subtest B: rename-out `exports/sub` + plant symlink `exports/sub -> evil` AFTER dirfd is pinned
+      const ipcB = makeMockIpcMain();
+      registerIpcHandlers({
+        ipcMain: ipcB,
+        store,
+        exportRootDir: root,
+        trustedOriginUrl: TRUSTED_RENDERER_URL,
+        onBeforeExportWrite: ({ stage }) => {
+          if (stage === 'after_pin') {
+            fsSync.renameSync(path.join(root, 'sub'), path.join(root, 'sub.orig'));
+            fsSync.symlinkSync(evil, path.join(root, 'sub'));
+          }
+        }
+      });
+      const resB = await ipcB.invoke('clip:export', trustedEvent, { filename: 'sub/escaped_b.json' });
+      assert.equal(resB.ok, false, 'TOCTOU rename+symlink swap after_pin allowed export!');
+      assert.equal(resB.error?.code, 'PATH_ESCAPE');
+      assert.equal(fsSync.existsSync(path.join(evil, 'escaped_b.json')), false, 'File escaped outside root (after_pin)!');
+
+      // Also verify direct writeSafeExportFile leaf symlink swap defense
+      const pathMod = await importFresh('src/main/pathGuard.js');
+      assert.equal(typeof pathMod.writeSafeExportFile, 'function', 'Missing TOCTOU-free writeSafeExportFile');
+      const root2 = path.join(baseTmp, 'exports2');
+      await fs.mkdir(root2, { recursive: true });
+      assert.throws(() => {
+        pathMod.writeSafeExportFile(root2, 'leaf.json', '{"x":1}', {
+          onBeforeWrite: ({ stage }) => {
+            if (stage === 'after_validate') {
+              fsSync.symlinkSync(path.join(evil, 'escaped_leaf.json'), path.join(root2, 'leaf.json'));
+            }
+          }
+        });
+      }, /PATH_ESCAPE|symlink/i);
+      assert.equal(fsSync.existsSync(path.join(evil, 'escaped_leaf.json')), false, 'Leaf symlink swap escaped root!');
+    } finally {
+      await fs.rm(baseTmp, { recursive: true, force: true });
+    }
+  });
+
+  // 19. Performance budget: 50 concurrent writes + 100 searches < 2500 ms
   await runCheck('PERF-01_50_writes_100_searches_budget', 'performance', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'cv-perf-'));
     try {

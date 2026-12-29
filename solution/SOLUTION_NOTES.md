@@ -19,4 +19,8 @@
      - 严格校验 `Vault` 与每条 `Clip` 的必填字段、类型及 ID 唯一性；非法主文件隔离重命名为 `vault.json.corrupt.<ts>`。
      - 明确提交协议：先 `appendWalSynced()`（写入并 `fsync`）再执行临时文件 + `fsync` + 原子 `rename` 并更新 `vault.json.bak`。提供 `CLIPVAULT_CRASH_AFTER_WAL_SYNC=1` 测试钩子在真实子进程中触发 `SIGKILL` 回归验证。
      - 启动时无论主文件是否有效，均检查并按 `revision` 升序幂等重放待处理 WAL（跳过截断尾行），覆盖“合法旧主文件 + 新 WAL”、“损坏主文件 + 备份 + WAL”、“截断 WAL”与“连续中断”。
-     - `getRecoveryInfo()` 返回真实恢复元数据（`source: 'primary+wal' | 'backup+wal' | 'backup' | ...`），渲染器据此展示恢复横幅。
+     - `getRecoveryInfo()` 返回真实恢复元数据（`source: 'primary+wal' | 'primary+wal_sanitized' | 'backup+wal' | 'backup' | ...`、`walQuarantinedFile`、`corruptWalLines`），渲染器据此展示恢复横幅。
+
+4. **`v1.2.0` 增量修补（第二轮复测两项遗漏）**
+   - **P0 · 无换行符 WAL 坏尾拼接与连续崩溃丢数据（`vaultStore.js`）**：启动时校验每一行及末尾 `\n`；若存在坏行或缺失 `\n`，先隔离拷贝至 `vault.wal.corrupt.<ts>.jsonl` 再原子重写清空 `vault.wal.jsonl`，并在 `appendWalSynced`/`appendWalSync` 追加前检测末字节（非 `\n` 时强制前置 `\n` 再写入并 `fsync`）；同时在 `vault.json` 原子 `rename` 后执行父目录 `fsync`。`reference` 与 `alt_solution` 均通过 `CRASH-05`。
+   - **P1 · 校验与写入间 TOCTOU 目录/叶子符号链接替换竞态（`pathGuard.js` + `ipcHandlers.js`）**：新增 `writeSafeExportFile()`，在 Linux 下通过 `/proc/self/fd/<dirfd>/<segment>` + `O_DIRECTORY | O_NOFOLLOW` 固定目录 inode，核验 `readlinkSync('/proc/self/fd/<dirfd>')` 未变化且未逃逸后，再经 `O_CREAT | O_EXCL | O_NOFOLLOW`（`reference` 临时文件 + `fsync` + 原子 `rename`）或 `O_TRUNC | O_NOFOLLOW`（`alt_solution`）写入并 `fsync`。`clip:export` 先读取快照再直接调用 `writeSafeExportFile`，消除 `await` 间隙。`reference` 与 `alt_solution` 均通过 `SEC-08`。

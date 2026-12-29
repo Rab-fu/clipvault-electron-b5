@@ -1,14 +1,14 @@
-[PASS] REG-01_existing_smoke_suite (regression, 231ms)
-[PASS] FUNC-01_crud_and_search (functional, 15ms)
+[PASS] REG-01_existing_smoke_suite (regression, 212ms)
+[PASS] FUNC-01_crud_and_search (functional, 17ms)
 [FAIL] FUNC-02_duplicate_id_and_strict_boolean_pinned (validation, 8ms): Duplicate clip ID must be rejected
 
 true !== false
 
-[FAIL] RACE-01_25_concurrent_creates_no_lost_update (concurrency, 27ms): Expected 25 clips, got 1 (lost update!)
+[FAIL] RACE-01_25_concurrent_creates_no_lost_update (concurrency, 29ms): Expected 25 clips, got 1 (lost update!)
 
 1 !== 25
 
-[FAIL] RACE-02_expected_revision_conflict_and_delete_guard (concurrency, 21ms): Expected values to be strictly equal:
+[FAIL] RACE-02_expected_revision_conflict_and_delete_guard (concurrency, 16ms): Expected values to be strictly equal:
 
 true !== false
 
@@ -24,12 +24,12 @@ true !== false
 
 true !== false
 
-[FAIL] SEC-04_ipc_sender_validation_and_schema_bounds (security, 4ms): Expected values to be strictly equal:
+[FAIL] SEC-04_ipc_sender_validation_and_schema_bounds (security, 3ms): Expected values to be strictly equal:
 
 true !== false
 
 [FAIL] SEC-05_path_guard_traversal_prefix_null_and_dangling_symlink (security, 3ms): Missing expected exception: Failed to block: ../safe-evil/leak.json
-[FAIL] SEC-06_renderer_strict_csp_meta (security, 2ms): The input did not match the regular expression /Content-Security-Policy/i. Input:
+[FAIL] SEC-06_renderer_strict_csp_meta (security, 1ms): The input did not match the regular expression /Content-Security-Policy/i. Input:
 
 '<!doctype html>\n' +
   '<html lang="en">\n' +
@@ -84,7 +84,7 @@ true !== false
   '</html>\n'
 
 [FAIL] SEC-07_electron_entry_preload_cjs_and_assets (security, 2ms): preload.cjs must not leak raw ipcRenderer
-[FAIL] CRASH-01_corrupt_vault_quarantine_and_recovery (recovery, 5ms): Backup file vault.json.bak missing
+[FAIL] CRASH-01_corrupt_vault_quarantine_and_recovery (recovery, 4ms): Backup file vault.json.bak missing
 
 false !== true
 
@@ -92,14 +92,22 @@ false !== true
 
 false !== true
 
-[FAIL] CRASH-03_real_sigkill_after_wal_sync_recovery (recovery, 94ms): Child exited (code=0, signal=null) before emitting WAL_SYNCED (missing WAL crash commit point)
-[FAIL] CRASH-04_truncated_wal_and_consecutive_recovery (recovery, 8ms): Expected values to be strictly equal:
+[FAIL] CRASH-03_real_sigkill_after_wal_sync_recovery (recovery, 75ms): Child exited (code=0, signal=null) before emitting WAL_SYNCED (missing WAL crash commit point)
+[FAIL] CRASH-04_truncated_wal_and_consecutive_recovery (recovery, 4ms): Expected values to be strictly equal:
 
 1 !== 2
 
-[FAIL] PERF-01_50_writes_100_searches_budget (performance, 71ms): Expected values to be strictly equal:
+[FAIL] CRASH-05_wal_truncated_no_newline_double_crash (recovery, 4ms): Truncated WAL without newline must trigger recovery/sanitization
+
+false !== true
+
+[FAIL] SEC-08_export_toctou_dir_and_leaf_symlink_swap_blocked (security, 7ms): TOCTOU directory swap after_validate allowed export!
+
+true !== false
+
+[FAIL] PERF-01_50_writes_100_searches_budget (performance, 68ms): Expected values to be strictly equal:
 
 1 !== 50
 
 
-VERIFIER SUMMARY: 2/17 PASSED (FAIL)
+VERIFIER SUMMARY: 2/19 PASSED (FAIL)

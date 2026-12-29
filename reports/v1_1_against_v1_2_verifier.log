@@ -1,0 +1,27 @@
+[PASS] REG-01_existing_smoke_suite (regression, 345ms)
+[PASS] FUNC-01_crud_and_search (functional, 100ms)
+[PASS] FUNC-02_duplicate_id_and_strict_boolean_pinned (validation, 41ms)
+[PASS] RACE-01_25_concurrent_creates_no_lost_update (concurrency, 864ms)
+[PASS] RACE-02_expected_revision_conflict_and_delete_guard (concurrency, 105ms)
+[PASS] SEC-01_electron_webpreferences_sandbox (security, 0ms)
+[PASS] SEC-02_preload_narrow_bridge_no_raw_ipc (security, 1ms)
+[PASS] SEC-03_sender_navigation_popup_permission_guards (security, 0ms)
+[PASS] SEC-04_ipc_sender_validation_and_schema_bounds (security, 46ms)
+[PASS] SEC-05_path_guard_traversal_prefix_null_and_dangling_symlink (security, 51ms)
+[PASS] SEC-06_renderer_strict_csp_meta (security, 1ms)
+[PASS] SEC-07_electron_entry_preload_cjs_and_assets (security, 2ms)
+[PASS] CRASH-01_corrupt_vault_quarantine_and_recovery (recovery, 84ms)
+[PASS] CRASH-02_strict_schema_missing_title_quarantine (recovery, 53ms)
+[PASS] CRASH-03_real_sigkill_after_wal_sync_recovery (recovery, 143ms)
+[PASS] CRASH-04_truncated_wal_and_consecutive_recovery (recovery, 75ms)
+[FAIL] CRASH-05_wal_truncated_no_newline_double_crash (recovery, 50ms): Truncated WAL without newline must trigger recovery/sanitization
+
+false !== true
+
+[FAIL] SEC-08_export_toctou_dir_and_leaf_symlink_swap_blocked (security, 56ms): TOCTOU directory swap after_validate allowed export!
+
+true !== false
+
+[PASS] PERF-01_50_writes_100_searches_budget (performance, 1395ms)
+
+VERIFIER SUMMARY: 17/19 PASSED (FAIL)

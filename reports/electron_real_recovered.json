@@ -5,7 +5,9 @@
   "recoveryInfo": {
     "recovered": true,
     "source": "backup+wal",
-    "quarantinedFile": "vault.json.corrupt.1798514055223",
+    "quarantinedFile": "vault.json.corrupt.1798515325560",
+    "walQuarantinedFile": null,
+    "corruptWalLines": 0,
     "restoredCount": 3,
     "replayedOps": 1
   },
@@ -14,7 +16,7 @@
     "hasNodeRequire": false,
     "hasProcess": false,
     "leakedIpc": false,
-    "bannerText": "Recovered 3 clip(s) from backup+wal. Corrupted vault quarantined as vault.json.corrupt.1798514055223.",
+    "bannerText": "Recovered 3 clip(s) from backup+wal. Corrupted vault quarantined as vault.json.corrupt.1798515325560.",
     "bannerHidden": false,
     "beforeCount": 3,
     "afterCount": 4,
@@ -30,7 +32,7 @@
   "willNavigateBlocked": true,
   "blockedUrl": "https://evil.example/blocked",
   "navBlocked": true,
-  "finalUrl": "file:///tmp/tmp.UYtd9nzMuj/src/renderer/index.html",
+  "finalUrl": "file:///tmp/tmp.8JOdlYtMOD/src/renderer/index.html",
   "unauthorizedSenderRejected": true,
   "trustedSenderAccepted": true
 }

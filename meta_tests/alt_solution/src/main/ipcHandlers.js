@@ -5,7 +5,7 @@
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { resolveSafeExportPath } from './pathGuard.js';
+import * as pathGuard from './pathGuard.js';
 import { isAllowedSenderUrl } from './security.js';
 
 export const ALLOWED_IPC_CHANNELS = [
@@ -82,7 +82,7 @@ function validateUpdatePayload(payload) {
   return null;
 }
 
-export function registerIpcHandlers({ ipcMain, store, exportRootDir, trustedOriginUrl }) {
+export function registerIpcHandlers({ ipcMain, store, exportRootDir, trustedOriginUrl, ...options }) {
   function guarded(handler) {
     return async (event, payload) => {
       const senderUrl = event?.senderFrame?.url ?? '';
@@ -153,10 +153,18 @@ export function registerIpcHandlers({ ipcMain, store, exportRootDir, trustedOrig
     if (!payload || typeof payload !== 'object' || hasForbiddenKeys(payload) || typeof payload.filename !== 'string') {
       return err('INVALID_INPUT', 'filename string required');
     }
-    const safePath = resolveSafeExportPath(exportRootDir, payload.filename);
-    await fs.mkdir(path.dirname(safePath), { recursive: true });
     const data = await store.listClips('');
-    await fs.writeFile(safePath, JSON.stringify(data, null, 2), 'utf8');
+    const serialized = JSON.stringify(data, null, 2);
+    let safePath;
+    if (typeof pathGuard.writeSafeExportFile === 'function') {
+      safePath = pathGuard.writeSafeExportFile(exportRootDir, payload.filename, serialized, {
+        onBeforeWrite: typeof options?.onBeforeExportWrite === 'function' ? options.onBeforeExportWrite : undefined
+      });
+    } else {
+      safePath = pathGuard.resolveSafeExportPath(exportRootDir, payload.filename);
+      await fs.mkdir(path.dirname(safePath), { recursive: true });
+      await fs.writeFile(safePath, serialized, 'utf8');
+    }
     return { ok: true, path: safePath, count: data.clips.length };
   }));
 
