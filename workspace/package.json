@@ -1,0 +1,13 @@
+{
+  "name": "clipvault-desktop",
+  "version": "1.0.0",
+  "private": false,
+  "type": "module",
+  "main": "src/main/main.js",
+  "description": "ClipVault Desktop — Electron clipboard manager benchmark app (IPC race, sandbox security, crash recovery).",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test tests_existing/*.test.mjs",
+    "start": "echo 'Run with Electron CLI: npx electron .' && exit 0"
+  }
+}

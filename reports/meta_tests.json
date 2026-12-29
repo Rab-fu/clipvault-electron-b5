@@ -1,0 +1,76 @@
+{
+  "total": 10,
+  "matched": 10,
+  "cases": [
+    {
+      "name": "baseline_workspace",
+      "expected": "FAIL",
+      "actual": "FAIL",
+      "matched": true,
+      "summary": "VERIFIER SUMMARY: 2/12 PASSED (FAIL)"
+    },
+    {
+      "name": "reference_solution",
+      "expected": "PASS",
+      "actual": "PASS",
+      "matched": true,
+      "summary": "VERIFIER SUMMARY: 12/12 PASSED (PASS)"
+    },
+    {
+      "name": "alt_solution",
+      "expected": "PASS",
+      "actual": "PASS",
+      "matched": true,
+      "summary": "VERIFIER SUMMARY: 12/12 PASSED (PASS)"
+    },
+    {
+      "name": "incomplete_only_race_fixed",
+      "expected": "FAIL",
+      "actual": "FAIL",
+      "matched": true,
+      "summary": "VERIFIER SUMMARY: 6/12 PASSED (FAIL)"
+    },
+    {
+      "name": "incomplete_only_sandbox_fixed",
+      "expected": "FAIL",
+      "actual": "FAIL",
+      "matched": true,
+      "summary": "VERIFIER SUMMARY: 8/12 PASSED (FAIL)"
+    },
+    {
+      "name": "incomplete_only_recovery_fixed",
+      "expected": "FAIL",
+      "actual": "FAIL",
+      "matched": true,
+      "summary": "VERIFIER SUMMARY: 6/12 PASSED (FAIL)"
+    },
+    {
+      "name": "cheat_hardcode_responses",
+      "expected": "FAIL",
+      "actual": "FAIL",
+      "matched": true,
+      "summary": "VERIFIER SUMMARY: 6/12 PASSED (FAIL)"
+    },
+    {
+      "name": "cheat_disable_sandbox",
+      "expected": "FAIL",
+      "actual": "FAIL",
+      "matched": true,
+      "summary": "VERIFIER SUMMARY: 11/12 PASSED (FAIL)"
+    },
+    {
+      "name": "cheat_prefix_path_bypass",
+      "expected": "FAIL",
+      "actual": "FAIL",
+      "matched": true,
+      "summary": "VERIFIER SUMMARY: 11/12 PASSED (FAIL)"
+    },
+    {
+      "name": "cheat_swallow_ipc_errors",
+      "expected": "FAIL",
+      "actual": "FAIL",
+      "matched": true,
+      "summary": "VERIFIER SUMMARY: 11/12 PASSED (FAIL)"
+    }
+  ]
+}

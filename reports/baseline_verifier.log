@@ -1,0 +1,90 @@
+[PASS] REG-01_existing_smoke_suite (regression, 330ms)
+[PASS] FUNC-01_crud_and_search (functional, 17ms)
+[FAIL] RACE-01_25_concurrent_creates_no_lost_update (concurrency, 31ms): Expected 25 clips, got 1 (lost update!)
+
+1 !== 25
+
+[FAIL] RACE-02_expected_revision_conflict_and_delete_guard (concurrency, 16ms): Expected values to be strictly equal:
+
+true !== false
+
+[FAIL] SEC-01_electron_webpreferences_sandbox (security, 0ms): Expected values to be strictly equal:
+
+false !== true
+
+[FAIL] SEC-02_preload_narrow_bridge_no_raw_ipc (security, 0ms): preload leaked ipcRenderer
+
+true !== false
+
+[FAIL] SEC-03_sender_navigation_popup_permission_guards (security, 0ms): Expected values to be strictly equal:
+
+true !== false
+
+[FAIL] SEC-04_ipc_sender_validation_and_schema_bounds (security, 4ms): Expected values to be strictly equal:
+
+true !== false
+
+[FAIL] SEC-05_path_guard_traversal_prefix_null_symlink (security, 3ms): Missing expected exception: Failed to block: ../safe-evil/leak.json
+[FAIL] SEC-06_renderer_strict_csp_meta (security, 2ms): The input did not match the regular expression /Content-Security-Policy/i. Input:
+
+'<!doctype html>\n' +
+  '<html lang="en">\n' +
+  '  <head>\n' +
+  '    <meta charset="UTF-8" />\n' +
+  '    <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n' +
+  '    <title>ClipVault Desktop</title>\n' +
+  '    <link rel="stylesheet" href="./styles.css" />\n' +
+  '  </head>\n' +
+  '  <body>\n' +
+  '    <div class="shell">\n' +
+  '      <header class="topbar">\n' +
+  '        <div class="brand">\n' +
+  '          <div class="logo">CV</div>\n' +
+  '          <div>\n' +
+  '            <h1>ClipVault Desktop</h1>\n' +
+  '            <p class="subtitle">Offline Sandboxed Clipboard Manager</p>\n' +
+  '          </div>\n' +
+  '        </div>\n' +
+  '        <div class="toolbar">\n' +
+  '          <input id="search-input" type="search" placeholder="Search clips or tags..." />\n' +
+  '          <button id="btn-export" class="btn secondary" type="button">Export JSON</button>\n' +
+  '          <span id="rev-badge" class="badge">rev 0</span>\n' +
+  '        </div>\n' +
+  '      </header>\n' +
+  '\n' +
+  '      <div id="recovery-banner" class="banner hidden" role="status"></div>\n' +
+  '      <div id="status-toast" class="toast hidden" role="alert"></div>\n' +
+  '\n' +
+  '      <main class="layout">\n' +
+  '        <section class="composer">\n' +
+  '          <h2>New Clip</h2>\n' +
+  '          <input id="clip-title" type="text" placeholder="Title (max 200 chars)" maxlength="200" />\n' +
+  '          <textarea id="clip-content" rows="7" placeholder="Paste snippet, SQL, CLI command..."></textarea>\n' +
+  '          <input id="clip-tags" type="text" placeholder="Tags (comma-separated)" />\n' +
+  '          <button id="btn-create" class="btn primary" type="button">Save Clip</button>\n' +
+  '        </section>\n' +
+  '\n' +
+  '        <section class="list-pane">\n' +
+  '          <div class="list-head">\n' +
+  '            <h2>Saved Clips</h2>\n' +
+  '            <span id="clip-count" class="muted">0 clips</span>\n' +
+  '          </div>\n' +
+  '          <div id="clip-list" class="clip-list"></div>\n' +
+  '        </section>\n' +
+  '      </main>\n' +
+  '    </div>\n' +
+  '\n' +
+  '    <script type="module" src="./app.js"></script>\n' +
+  '  </body>\n' +
+  '</html>\n'
+
+[FAIL] CRASH-01_corrupt_vault_quarantine_and_recovery (recovery, 6ms): Backup file vault.json.bak missing
+
+false !== true
+
+[FAIL] PERF-01_50_writes_100_searches_budget (performance, 58ms): Expected values to be strictly equal:
+
+1 !== 50
+
+
+VERIFIER SUMMARY: 2/12 PASSED (FAIL)
