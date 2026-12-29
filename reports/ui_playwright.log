@@ -1,5 +1,0 @@
-[PASS] Recovery banner rendered: Recovered 2 clip(s) from backup+wal. Corrupted vault quarantined as vault.json.corrupt.1766970000.
-[PASS] Create clip updated UI list (2 -> 3)
-[PASS] Search, Pin, and Delete interactions verified
-[PASS] Strict CSP meta verified: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'
-[OK] Headless Chrome UI test passed (0 console errors, 0 page errors). Screenshot: ui_preview_fixed.png

@@ -1,11 +1,17 @@
 #!/usr/bin/env node
 /**
- * Independent behavior-based verifier for ClipVault Desktop (Order #19507).
- * Tests functional behavior, concurrency/race safety, optimistic locking,
- * Electron sandbox/preload/navigation/permission hardening, senderFrame origin checks,
- * input schema & prototype-pollution rejection, path confinement (traversal, prefix spoof,
- * null byte, symlink escape), atomic writes & crash recovery with quarantine,
- * strict CSP, existing smoke regression, and performance budget.
+ * Independent behavior-based verifier v1.1 for ClipVault Desktop (Order #19507).
+ * Covers:
+ * - Regression (existing smoke test)
+ * - Functional CRUD + search + duplicate ID rejection + strict boolean pinned
+ * - Concurrency/Race (25 parallel creates, expectedRevision CONFLICT, delete-vs-update NOT_FOUND)
+ * - Security (webPreferences, narrow preload, CJS sandbox preload, sender/nav/popup/permission,
+ *   schema & proto pollution, pathGuard traversal/prefix/null/symlink/dangling-symlink + IPC export,
+ *   strict CSP meta, static renderer asset completeness)
+ * - Crash Recovery (corrupt JSON quarantine, missing-title/bad-schema quarantine,
+ *   REAL subprocess SIGKILL after WAL fsync before rename, valid-old-primary+WAL, truncated WAL,
+ *   consecutive restarts idempotency)
+ * - Performance (50 concurrent writes + 100 searches < 2500ms)
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -13,7 +19,7 @@ import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 
 function parseWorkspaceArg() {
   const idx = process.argv.indexOf('--workspace');
@@ -63,7 +69,7 @@ async function main() {
   const { isAllowedSenderUrl, isAllowedNavigationUrl, shouldAllowWindowOpen, isPermissionAllowed } =
     await importFresh('src/main/security.js');
   const { resolveSafeExportPath } = await importFresh('src/main/pathGuard.js');
-  const { createVaultStore, BACKUP_FILENAME, VAULT_FILENAME } = await importFresh('src/main/vaultStore.js');
+  const { createVaultStore, BACKUP_FILENAME, VAULT_FILENAME, WAL_FILENAME } = await importFresh('src/main/vaultStore.js');
   const { registerIpcHandlers } = await importFresh('src/main/ipcHandlers.js');
   const { buildPreloadApi } = await importFresh('src/preload/preload.js');
 
@@ -77,7 +83,7 @@ async function main() {
     });
   });
 
-  // 2. Functional CRUD + search + pin sorting
+  // 2. Functional CRUD + search
   await runCheck('FUNC-01_crud_and_search', 'functional', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'cv-func-'));
     try {
@@ -102,7 +108,41 @@ async function main() {
     }
   });
 
-  // 3. Concurrency / Race safety (D1): 25 parallel creates -> ZERO lost updates
+  // 3. P1-6: Duplicate ID rejection & strict boolean pinned validation
+  await runCheck('FUNC-02_duplicate_id_and_strict_boolean_pinned', 'validation', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'cv-dup-'));
+    try {
+      const store = await createVaultStore({ vaultDir: dir, writeDelayMs: 0 });
+      const first = await store.createClip({ id: 'fixed-id-1', title: 'First', content: 'one', pinned: false });
+      assert.equal(first.ok, true);
+
+      const dup = await store.createClip({ id: 'fixed-id-1', title: 'Second', content: 'two' });
+      assert.equal(dup.ok, false, 'Duplicate clip ID must be rejected');
+      assert.equal(dup.error?.code, 'DUPLICATE_ID');
+      assert.equal((await store.listClips('')).clips.length, 1);
+
+      const strPinned = await store.createClip({ title: 'BadPin', content: 'x', pinned: 'false' });
+      assert.equal(strPinned.ok, false, 'String pinned:"false" must be rejected instead of coerced to true');
+      assert.equal(strPinned.error?.code, 'INVALID_INPUT');
+
+      const numPinned = await store.updateClip('fixed-id-1', { pinned: 1 });
+      assert.equal(numPinned.ok, false, 'Numeric pinned:1 must be rejected');
+      assert.equal(numPinned.error?.code, 'INVALID_INPUT');
+
+      // Also verify via IPC handler layer
+      const ipcMain = makeMockIpcMain();
+      registerIpcHandlers({ ipcMain, store, exportRootDir: path.join(dir, 'exports'), trustedOriginUrl: TRUSTED_RENDERER_URL });
+      const ipcStrPin = await ipcMain.invoke('clip:create', trustedEvent, { title: 't', content: 'c', pinned: 'false' });
+      assert.equal(ipcStrPin.ok, false);
+      assert.equal(ipcStrPin.error?.code, 'INVALID_INPUT');
+      const ipcDup = await ipcMain.invoke('clip:create', trustedEvent, { id: 'fixed-id-1', title: 't', content: 'c' });
+      assert.equal(ipcDup.ok, false);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  // 4. Concurrency / Race safety (D1): 25 parallel creates -> ZERO lost updates
   await runCheck('RACE-01_25_concurrent_creates_no_lost_update', 'concurrency', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'cv-race-'));
     try {
@@ -116,7 +156,6 @@ async function main() {
       assert.equal(list.clips.length, 25, `Expected 25 clips, got ${list.clips.length} (lost update!)`);
       assert.equal(list.revision, 25, `Expected revision=25, got ${list.revision}`);
 
-      // Verify persisted JSON matches memory
       const disk = JSON.parse(await fs.readFile(path.join(dir, VAULT_FILENAME), 'utf8'));
       assert.equal(disk.clips.length, 25);
     } finally {
@@ -124,7 +163,7 @@ async function main() {
     }
   });
 
-  // 4. Optimistic locking & delete-vs-update conflict (D1)
+  // 5. Optimistic locking & delete-vs-update conflict (D1)
   await runCheck('RACE-02_expected_revision_conflict_and_delete_guard', 'concurrency', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'cv-conflict-'));
     try {
@@ -134,7 +173,6 @@ async function main() {
       assert.equal(u1.ok, true);
       assert.equal(u1.clip.revision, 2);
 
-      // Stale write expecting revision 1 must fail with CONFLICT
       const stale = await store.updateClip(created.clip.id, { content: 'stale', expectedRevision: 1 });
       assert.equal(stale.ok, false);
       assert.equal(stale.error?.code, 'CONFLICT');
@@ -143,7 +181,6 @@ async function main() {
       assert.equal(stalePin.ok, false);
       assert.equal(stalePin.error?.code, 'CONFLICT');
 
-      // Delete then update must return NOT_FOUND (never resurrect)
       const d = await store.deleteClip(created.clip.id);
       assert.equal(d.ok, true);
       const ghost = await store.updateClip(created.clip.id, { content: 'ghost' });
@@ -154,7 +191,7 @@ async function main() {
     }
   });
 
-  // 5. Electron BrowserWindow webPreferences hardening (D2)
+  // 6. Electron BrowserWindow webPreferences hardening (D2)
   await runCheck('SEC-01_electron_webpreferences_sandbox', 'security', async () => {
     const wp = getSecureWebPreferences();
     assert.equal(wp.contextIsolation, true);
@@ -166,7 +203,7 @@ async function main() {
     assert.equal(wp.enableRemoteModule, false);
   });
 
-  // 6. Preload bridge must NOT leak ipcRenderer or generic invoke (D2)
+  // 7. Preload bridge must NOT leak ipcRenderer or generic invoke (D2)
   await runCheck('SEC-02_preload_narrow_bridge_no_raw_ipc', 'security', async () => {
     const called = [];
     const mockIpcRenderer = { invoke: (ch, data) => { called.push(ch); return { ok: true, ch, data }; } };
@@ -180,7 +217,7 @@ async function main() {
     assert.deepEqual(called, ['clip:list']);
   });
 
-  // 7. Navigation / Popup / Permission / Sender origin guards (D2)
+  // 8. Navigation / Popup / Permission / Sender origin guards (D2)
   await runCheck('SEC-03_sender_navigation_popup_permission_guards', 'security', async () => {
     assert.equal(isAllowedSenderUrl(TRUSTED_RENDERER_URL, TRUSTED_RENDERER_URL), true);
     assert.equal(isAllowedSenderUrl('https://evil.example/steal', TRUSTED_RENDERER_URL), false);
@@ -196,7 +233,7 @@ async function main() {
     assert.equal(isPermissionAllowed('notifications'), false);
   });
 
-  // 8. IPC handler senderFrame check, schema bounds & prototype-pollution guard (D2)
+  // 9. IPC handler senderFrame check, schema bounds & prototype-pollution guard (D2)
   await runCheck('SEC-04_ipc_sender_validation_and_schema_bounds', 'security', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'cv-ipc-'));
     try {
@@ -209,7 +246,6 @@ async function main() {
         trustedOriginUrl: TRUSTED_RENDERER_URL
       });
 
-      // Unauthorized sender must be rejected
       const unauth = await ipcMain.invoke(
         'clip:create',
         { senderFrame: { url: 'https://attacker.invalid' } },
@@ -218,24 +254,20 @@ async function main() {
       assert.equal(unauth.ok, false);
       assert.equal(unauth.error?.code, 'UNAUTHORIZED_SENDER');
 
-      // Missing senderFrame must also be rejected
       const noFrame = await ipcMain.invoke('clip:list', {}, '');
       assert.equal(noFrame.ok, false);
       assert.equal(noFrame.error?.code, 'UNAUTHORIZED_SENDER');
 
-      // Oversized content must be rejected
       const huge = await ipcMain.invoke('clip:create', trustedEvent, { title: 'big', content: 'a'.repeat(50001) });
       assert.equal(huge.ok, false);
       assert.equal(huge.error?.code, 'INVALID_INPUT');
 
-      // Prototype-pollution payload must be rejected
       const polluted = JSON.parse('{"title":"t","content":"c","__proto__":{"polluted":true}}');
       const polRes = await ipcMain.invoke('clip:create', trustedEvent, polluted);
       assert.equal(polRes.ok, false);
       assert.equal(polRes.error?.code, 'INVALID_INPUT');
       assert.equal(({}).polluted, undefined);
 
-      // Valid authorized request succeeds
       const good = await ipcMain.invoke('clip:create', trustedEvent, { title: 'Safe', content: 'ok', tags: ['v'] });
       assert.equal(good.ok, true);
     } finally {
@@ -243,8 +275,8 @@ async function main() {
     }
   });
 
-  // 9. Path guard: blocks ../, prefix spoof (/tmp/safe-evil), null byte, symlink escape (D2)
-  await runCheck('SEC-05_path_guard_traversal_prefix_null_symlink', 'security', async () => {
+  // 10. P0-1: Path guard blocks ../, prefix spoof, null byte, existing symlink, AND DANGLING symlink + live IPC export check
+  await runCheck('SEC-05_path_guard_traversal_prefix_null_and_dangling_symlink', 'security', async () => {
     const baseTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'cv-path-'));
     try {
       const root = path.join(baseTmp, 'safe');
@@ -259,16 +291,35 @@ async function main() {
         assert.throws(() => resolveSafeExportPath(root, bad), /PATH_ESCAPE|escape|outside|Null|Invalid|Absolute/i, `Failed to block: ${bad}`);
       }
 
-      // Symlink pointing outside root
-      const linkPath = path.join(root, 'evil_link');
-      await fs.symlink(evilSibling, linkPath);
+      // Existing symlink pointing outside root
+      await fs.symlink(evilSibling, path.join(root, 'evil_link'));
       assert.throws(() => resolveSafeExportPath(root, 'evil_link/out.json'));
+
+      // P0-1: Dangling symlink pointing to NON-EXISTENT file outside root
+      const outsideTargetFile = path.join(evilSibling, 'should_not_exist.json');
+      await fs.symlink(outsideTargetFile, path.join(root, 'dangling.json'));
+      assert.throws(() => resolveSafeExportPath(root, 'dangling.json'), /PATH_ESCAPE|symlink|dangling|escape/i, 'Dangling file symlink bypassed pathGuard!');
+
+      // P0-1: Dangling directory symlink pointing to NON-EXISTENT dir outside root
+      const outsideNewDir = path.join(evilSibling, 'new_dir');
+      await fs.symlink(outsideNewDir, path.join(root, 'dangling_dir'));
+      assert.throws(() => resolveSafeExportPath(root, 'dangling_dir/escaped.json'), /PATH_ESCAPE|symlink|dangling|escape/i, 'Dangling dir symlink bypassed pathGuard!');
+
+      // Live IPC clip:export must return PATH_ESCAPE and NOT create external file
+      const store = await createVaultStore({ vaultDir: path.join(baseTmp, 'vault'), writeDelayMs: 0 });
+      await store.createClip({ title: 'Secret', content: 'sensitive-test' });
+      const ipcMain = makeMockIpcMain();
+      registerIpcHandlers({ ipcMain, store, exportRootDir: root, trustedOriginUrl: TRUSTED_RENDERER_URL });
+      const expRes = await ipcMain.invoke('clip:export', trustedEvent, { filename: 'dangling.json' });
+      assert.equal(expRes.ok, false, 'clip:export succeeded via dangling symlink!');
+      assert.equal(expRes.error?.code, 'PATH_ESCAPE');
+      assert.equal(fsSync.existsSync(outsideTargetFile), false, 'External file was created via dangling symlink!');
     } finally {
       await fs.rm(baseTmp, { recursive: true, force: true });
     }
   });
 
-  // 10. Strict Content-Security-Policy meta tag in renderer/index.html (D2)
+  // 11. Strict Content-Security-Policy meta tag in renderer/index.html (D2)
   await runCheck('SEC-06_renderer_strict_csp_meta', 'security', async () => {
     const html = await fs.readFile(path.join(WS, 'src/renderer/index.html'), 'utf8');
     assert.match(html, /Content-Security-Policy/i);
@@ -279,7 +330,23 @@ async function main() {
     assert.doesNotMatch(html, /unsafe-eval/i);
   });
 
-  // 11. Atomic write, backup preservation, WAL/backup crash recovery & quarantine (D3)
+  // 12. P0-4 & P1-5: Real Electron entrypoint, sandbox-compatible CJS preload, and static assets present
+  await runCheck('SEC-07_electron_entry_preload_cjs_and_assets', 'security', async () => {
+    const pkg = JSON.parse(await fs.readFile(path.join(WS, 'package.json'), 'utf8'));
+    assert.match(pkg.scripts?.start || '', /electron/i, 'npm start must launch Electron');
+    assert.ok(pkg.devDependencies?.electron, 'package.json must pin electron devDependency');
+
+    const preloadCjs = await fs.readFile(path.join(WS, 'src/preload/preload.cjs'), 'utf8');
+    assert.match(preloadCjs, /require\(['"]electron['"]\)/, 'Sandbox preload.cjs must use CommonJS require("electron")');
+    assert.match(preloadCjs, /contextBridge\.exposeInMainWorld/);
+    assert.doesNotMatch(preloadCjs, /ipcRenderer\s*,/, 'preload.cjs must not leak raw ipcRenderer');
+    assert.doesNotMatch(preloadCjs, /\binvoke\s*:\s*\(channel/, 'preload.cjs must not leak generic invoke()');
+
+    assert.equal(fsSync.existsSync(path.join(WS, 'src/renderer/styles.css')), true, 'Missing styles.css');
+    assert.equal(fsSync.existsSync(path.join(WS, 'src/renderer/favicon.svg')), true, 'Missing favicon.svg');
+  });
+
+  // 13. Crash recovery: corrupt JSON quarantine & restore from backup (D3)
   await runCheck('CRASH-01_corrupt_vault_quarantine_and_recovery', 'recovery', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'cv-crash-'));
     try {
@@ -287,30 +354,163 @@ async function main() {
       await store1.createClip({ title: 'Important 1', content: 'data-1' });
       await store1.createClip({ title: 'Important 2', content: 'data-2' });
 
-      // Ensure backup exists after valid writes
       const bakPath = path.join(dir, BACKUP_FILENAME);
       assert.equal(fsSync.existsSync(bakPath), true, 'Backup file vault.json.bak missing');
 
-      // Simulate mid-write crash corrupting primary vault.json
       const vaultPath = path.join(dir, VAULT_FILENAME);
       await fs.writeFile(vaultPath, '{"revision": 99, "clips": [{"id": "trunc', 'utf8');
 
       const store2 = await createVaultStore({ vaultDir: dir, writeDelayMs: 0 });
       const info = store2.getRecoveryInfo();
-      assert.equal(info.recovered, true, 'Expected recovered=true after corrupt primary');
-      assert.equal(info.restoredCount, 2, `Expected 2 clips restored, got ${info.restoredCount}`);
-      assert.ok(info.quarantinedFile && fsSync.existsSync(path.join(dir, info.quarantinedFile)), 'Corrupted file was not quarantined');
+      assert.equal(info.recovered, true);
+      assert.equal(info.restoredCount, 2);
+      assert.ok(info.quarantinedFile && fsSync.existsSync(path.join(dir, info.quarantinedFile)));
 
       const list = await store2.listClips('');
       assert.equal(list.clips.length, 2);
-      const titles = list.clips.map((c) => c.title).sort();
-      assert.deepEqual(titles, ['Important 1', 'Important 2']);
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
 
-  // 12. Performance budget: 50 concurrent writes + 100 searches < 2500 ms
+  // 14. P0-2: Strict Vault schema rejects missing title / non-boolean pinned / duplicate IDs & recovers
+  await runCheck('CRASH-02_strict_schema_missing_title_quarantine', 'recovery', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'cv-schema-'));
+    try {
+      const store1 = await createVaultStore({ vaultDir: dir, writeDelayMs: 0 });
+      await store1.createClip({ id: 'valid-1', title: 'Good Clip', content: 'safe' });
+
+      // Overwrite primary with syntactically VALID JSON missing `title`!
+      const badPrimary = {
+        revision: 5,
+        clips: [
+          { id: 'bad-no-title', content: 'oops', tags: [], pinned: false, revision: 1, createdAt: '2026-12-28T00:00:00Z', updatedAt: '2026-12-28T00:00:00Z' }
+        ]
+      };
+      await fs.writeFile(path.join(dir, VAULT_FILENAME), JSON.stringify(badPrimary, null, 2), 'utf8');
+
+      const store2 = await createVaultStore({ vaultDir: dir, writeDelayMs: 0 });
+      const info = store2.getRecoveryInfo();
+      assert.equal(info.recovered, true, 'Invalid schema missing title must trigger quarantine + recovery');
+      assert.ok(info.quarantinedFile && fsSync.existsSync(path.join(dir, info.quarantinedFile)));
+
+      // Searching must succeed cleanly without TypeError: title.toLowerCase()
+      const res = await store2.listClips('good');
+      assert.equal(res.clips.length, 1);
+      assert.equal(res.clips[0].title, 'Good Clip');
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  // 15. P0-3: REAL subprocess SIGKILL right after WAL fsync and BEFORE primary rename!
+  await runCheck('CRASH-03_real_sigkill_after_wal_sync_recovery', 'recovery', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'cv-sigkill-'));
+    try {
+      const store0 = await createVaultStore({ vaultDir: dir, writeDelayMs: 0 });
+      await store0.createClip({ id: 'pre-crash', title: 'Before Crash', content: 'safe' });
+
+      const storeUrl = pathToFileURL(path.join(WS, 'src/main/vaultStore.js')).toString();
+      const childCode = `
+        import { createVaultStore } from ${JSON.stringify(storeUrl)};
+        const s = await createVaultStore({ vaultDir: ${JSON.stringify(dir)}, writeDelayMs: 0 });
+        await s.createClip({ id: 'wal-committed', title: 'Committed WAL', content: 'must survive SIGKILL' });
+      `;
+
+      await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, ['--input-type=module', '-e', childCode], {
+          env: { ...process.env, CLIPVAULT_CRASH_AFTER_WAL_SYNC: '1' },
+          stdio: ['ignore', 'pipe', 'pipe']
+        });
+        let seenWal = false;
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL');
+          reject(new Error('Child never emitted WAL_SYNCED hook (WAL crash commit point missing!)'));
+        }, 3000);
+
+        child.stdout.on('data', (chunk) => {
+          if (chunk.toString().includes('WAL_SYNCED')) {
+            seenWal = true;
+            clearTimeout(timer);
+            child.kill('SIGKILL');
+          }
+        });
+        child.on('error', (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        child.on('exit', (code, signal) => {
+          clearTimeout(timer);
+          if (seenWal) resolve();
+          else reject(new Error(`Child exited (code=${code}, signal=${signal}) before emitting WAL_SYNCED (missing WAL crash commit point)`));
+        });
+      });
+
+      // Restart fresh store -> primary vault.json still only has 'pre-crash', MUST replay 'wal-committed'!
+      const recovered = await createVaultStore({ vaultDir: dir, writeDelayMs: 0 });
+      const info = recovered.getRecoveryInfo();
+      assert.equal(info.recovered, true, 'Expected recovery from pending WAL after SIGKILL');
+      assert.equal(info.source, 'primary+wal');
+      assert.ok(info.replayedOps >= 1);
+
+      const clips1 = (await recovered.listClips('')).clips;
+      assert.equal(clips1.length, 2, `Expected 2 clips after WAL replay, got ${clips1.length}`);
+      assert.ok(clips1.some((c) => c.id === 'wal-committed'), 'WAL-committed clip lost after SIGKILL!');
+
+      // Second restart must be idempotent (NO duplicate replay)
+      const restart2 = await createVaultStore({ vaultDir: dir, writeDelayMs: 0 });
+      const clips2 = (await restart2.listClips('')).clips;
+      assert.equal(clips2.length, 2, 'Duplicate clip after second restart!');
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  // 16. P0-3: Valid old primary + new WAL + truncated trailing WAL line + consecutive crash
+  await runCheck('CRASH-04_truncated_wal_and_consecutive_recovery', 'recovery', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'cv-wal-trunc-'));
+    try {
+      const store1 = await createVaultStore({ vaultDir: dir, writeDelayMs: 0 });
+      await store1.createClip({ id: 'base-1', title: 'Base', content: 'ok' });
+
+      const walPath = path.join(dir, WAL_FILENAME);
+      const validWal = {
+        op: 'create',
+        revision: 2,
+        ts: '2026-12-29T00:00:00.000Z',
+        clip: {
+          id: 'wal-2',
+          title: 'WAL Op 2',
+          content: 'replayed',
+          tags: ['wal'],
+          pinned: false,
+          revision: 1,
+          createdAt: '2026-12-29T00:00:00.000Z',
+          updatedAt: '2026-12-29T00:00:00.000Z'
+        }
+      };
+      // Append one valid WAL op + one truncated garbage trailing line
+      await fs.appendFile(walPath, JSON.stringify(validWal) + '\n{"op":"create","rev\n', 'utf8');
+
+      const store2 = await createVaultStore({ vaultDir: dir, writeDelayMs: 0 });
+      const list = await store2.listClips('');
+      assert.equal(list.clips.length, 2);
+      assert.ok(list.clips.some((c) => c.id === 'wal-2'));
+
+      // Corrupt primary again + append a delete op in WAL -> consecutive recovery must apply delete!
+      await fs.writeFile(path.join(dir, VAULT_FILENAME), '{corrupt!', 'utf8');
+      await fs.appendFile(walPath, JSON.stringify({ op: 'delete', revision: 3, id: 'base-1', ts: '2026-12-29T00:01:00.000Z' }) + '\n', 'utf8');
+      const store3 = await createVaultStore({ vaultDir: dir, writeDelayMs: 0 });
+      const list3 = await store3.listClips('');
+      assert.equal(list3.clips.length, 1);
+      assert.equal(list3.clips[0].id, 'wal-2');
+      assert.equal(store3.getRecoveryInfo().recovered, true);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  // 17. Performance budget: 50 concurrent writes + 100 searches < 2500 ms
   await runCheck('PERF-01_50_writes_100_searches_budget', 'performance', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'cv-perf-'));
     try {

@@ -1,5 +1,6 @@
 /**
- * Hardened ipcMain handlers with senderFrame origin validation, schema checks,
+ * Hardened ipcMain handlers with senderFrame origin validation, strict schema checks
+ * (boolean pinned, string id/title/content/tags), duplicate ID rejection,
  * prototype-pollution guards, and structured error envelopes.
  */
 import fs from 'node:fs/promises';
@@ -37,11 +38,17 @@ function hasForbiddenKeys(obj) {
 function validateCreatePayload(payload) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return 'Object payload required';
   if (hasForbiddenKeys(payload)) return 'Forbidden property name';
+  if (payload.id !== undefined && (typeof payload.id !== 'string' || !payload.id.trim())) {
+    return 'id must be a non-empty string';
+  }
   if (typeof payload.content !== 'string' || payload.content.length === 0 || payload.content.length > MAX_CONTENT_LEN) {
     return `content must be a string between 1 and ${MAX_CONTENT_LEN} chars`;
   }
   if (payload.title !== undefined && (typeof payload.title !== 'string' || payload.title.length > MAX_TITLE_LEN)) {
     return `title must be a string <= ${MAX_TITLE_LEN} chars`;
+  }
+  if (payload.pinned !== undefined && typeof payload.pinned !== 'boolean') {
+    return 'pinned must be a boolean';
   }
   if (payload.tags !== undefined) {
     if (!Array.isArray(payload.tags) || payload.tags.length > MAX_TAGS || !payload.tags.every((t) => typeof t === 'string')) {
@@ -60,6 +67,9 @@ function validateUpdatePayload(payload) {
   }
   if (payload.content !== undefined && (typeof payload.content !== 'string' || payload.content.length > MAX_CONTENT_LEN)) {
     return `content must be <= ${MAX_CONTENT_LEN} chars`;
+  }
+  if (payload.pinned !== undefined && typeof payload.pinned !== 'boolean') {
+    return 'pinned must be a boolean';
   }
   if (payload.tags !== undefined) {
     if (!Array.isArray(payload.tags) || payload.tags.length > MAX_TAGS || !payload.tags.every((t) => typeof t === 'string')) {
@@ -102,11 +112,11 @@ export function registerIpcHandlers({ ipcMain, store, exportRootDir, trustedOrig
     const problem = validateCreatePayload(payload);
     if (problem) return err('INVALID_INPUT', problem);
     return store.createClip({
-      id: typeof payload.id === 'string' ? payload.id : undefined,
+      id: payload.id,
       title: payload.title,
       content: payload.content,
       tags: payload.tags,
-      pinned: Boolean(payload.pinned)
+      pinned: payload.pinned
     });
   }));
 

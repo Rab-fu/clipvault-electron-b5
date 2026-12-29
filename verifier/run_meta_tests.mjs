@@ -43,7 +43,10 @@ async function main() {
   for (const c of CASES) {
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), `cv-meta-${c.name}-`));
     try {
-      await fs.cp(BASE_WS, tmp, { recursive: true });
+      await fs.cp(BASE_WS, tmp, {
+        recursive: true,
+        filter: (src) => path.basename(src) !== 'node_modules'
+      });
       if (c.base === 'reference') {
         await copyOverlay(REF_SRC, path.join(tmp, 'src'));
       }

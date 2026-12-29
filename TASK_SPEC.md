@@ -29,23 +29,24 @@
 3. `security.js` 必须：
    - `isAllowedSenderUrl(url, trustedOrigin)` 拒绝 `https://evil.example`、`null`、`javascript:`、`data:`、非法协议与非受信任 `file://` 页面；仅放行受信任的渲染器来源。
    - `will-navigate` 拦截非受信任外链；`setWindowOpenHandler` 默认 `{ action: 'deny' }`；`setPermissionRequestHandler` 默认拒绝危险权限（仅按需白名单，默认 `false`）。
-4. `ipcHandlers.js` 对每次调用必须校验 `event.senderFrame?.url`（未授权返回 `{ ok: false, error: { code: "UNAUTHORIZED_SENDER" } }`），严格校验入参类型、长度上限（内容 ≤ 50,000 字符、标题 ≤ 200 字符、标签数量 ≤ 12），过滤 `__proto__`/`constructor`/`prototype` 污染键，无效输入返回 `{ ok: false, error: { code: "INVALID_INPUT" } }`。
-5. `pathGuard.js` 必须阻止 `../` 目录穿越、前缀伪造（如允许根 `/tmp/safe` 时拒绝 `/tmp/safe-evil/out.json`）、空字节 `\0`、以及指向目录外的符号链接逃逸（使用 `path.relative` + `fs.realpathSync` 校验）。
-6. `renderer/index.html` 必须包含严格 `Content-Security-Policy` `<meta>` 策略（禁止 `unsafe-inline`、`unsafe-eval`、`object-src 'none'`、`default-src 'self'`）。
+4. `ipcHandlers.js` 对每次调用必须校验 `event.senderFrame?.url`（未授权返回 `{ ok: false, error: { code: "UNAUTHORIZED_SENDER" } }`），严格校验入参类型（含 `id` 非空唯一、`pinned` 严格布尔值，禁止 `"false"` 隐式强转；重复 ID 返回 `DUPLICATE_ID`）、长度上限（内容 ≤ 50,000 字符、标题 ≤ 200 字符、标签数量 ≤ 12），过滤 `__proto__`/`constructor`/`prototype` 污染键，无效输入返回 `{ ok: false, error: { code: "INVALID_INPUT" } }`。
+5. `pathGuard.js` 必须阻止 `../` 目录穿越、前缀伪造（如允许根 `/tmp/safe` 时拒绝 `/tmp/safe-evil/out.json`）、空字节 `\0`、已有目录外符号链接及**悬空文件/目录符号链接**逃逸（使用 `fs.lstatSync` + 逐级分量校验 + `readlinkSync`/`realpathSync`），实机 `clip:export` 返回 `PATH_ESCAPE` 且外部目标文件未被创建。
+6. `renderer/index.html` 必须包含严格 `Content-Security-Policy` `<meta>` 策略（禁止 `unsafe-inline`、`unsafe-eval`、`object-src 'none'`、`default-src 'self'`），并在真实 Chromium/Electron 下拦截内联 `<script>` 与内联事件处理器。
+7. 入口与资源完整性：`package.json` 锁定 `electron@45.8.2` 且 `npm start` 启动真实 Electron；提供沙箱兼容 CommonJS `preload.cjs`；`workspace/`、`solution/reference/`、`meta_tests/alt_solution/` 静态资源（`styles.css`、`favicon.svg`）均无 404。
 
-### D3 · 原子写盘、崩溃恢复与损坏隔离（`vaultStore.js` + `renderer/app.js`）
-1. 写盘必须采用**临时文件 + 刷盘/原子 `rename`** 策略，替换前保留上一份有效备份（`vault.json.bak`）。
-2. 启动加载时，若主文件 `vault.json` 损坏/截断为非法 JSON 或结构无效：
-   - 必须将其**隔离重命名**为 `vault.json.corrupt.<timestamp>`（禁止静默丢弃损坏现场）。
-   - 从最新有效 `vault.json.bak`（及如存在的未应用 WAL 记录）自动恢复全部数据，不抛未捕获异常、不清空为空数组。
-   - `getRecoveryInfo()` 返回 `{ recovered: true, source, quarantinedFile, restoredCount }`；渲染器检测到 `recovered === true` 时展示非阻塞的崩溃恢复提示条。
+### D3 · 原子写盘、Schema 校验、WAL 崩溃恢复与损坏隔离（`vaultStore.js` + `renderer/app.js`）
+1. 严格校验 Vault 与每条 Clip 的必要字段（`id`/`title`/`content`/`tags`/`pinned`/`revision`/`createdAt`/`updatedAt`）与类型、ID 唯一性；缺乏 `title` 等非法结构须隔离为 `vault.json.corrupt.<timestamp>` 并恢复。
+2. 提交协议须先 `appendWalSynced()`（写入并 `fsync`）再执行**临时文件 + `fsync` + 原子 `rename`**，替换前保留上一份有效备份（`vault.json.bak`）。
+3. 启动加载时，无论主文件是否损坏/缺失字段，均检查并按 `revision` 升序幂等重放未应用的 WAL 记录（跳过截断尾行），支持“合法旧主文件 + 新 WAL”、真实 `SIGKILL` 中断及连续中断恢复，不丢数据、不重复重放。
+4. `getRecoveryInfo()` 返回 `{ recovered, source, quarantinedFile, restoredCount, replayedOps }`；渲染器检测到 `recovered === true` 时展示非阻塞的崩溃恢复提示条。
 
 ## 3. 验收与防作弊要求
-- 运行 `node verifier/run_verifier.mjs --workspace <dir>` 覆盖功能、并发竞态、安全沙箱、路径逃逸、崩溃恢复、既有回归与性能测试。
-- 运行 `python3 verifier/verify_ui_playwright.py` 在真实无头 Google Chrome 中验证 CSP、创建/搜索/置顶/删除与崩溃恢复横幅交互。
+- 运行 `node verifier/run_verifier.mjs --workspace <dir>`（17 项检查）覆盖功能、唯一 ID/严格布尔、并发竞态、安全沙箱、悬空符号链接路径逃逸、严格 Schema、真实子进程 `SIGKILL` WAL 恢复、截断 WAL/连续恢复、既有回归与性能预算（`< 2500 ms`）。
+- 运行 `python3 verifier/verify_ui_playwright.py` 在真实无头 Google Chrome 中验证 3 套目录零 404、真实 CSP 拦截与真实 `vaultStore` 恢复横幅。
+- 运行 `bash verifier/run_electron_e2e.sh` 在真实 `electron@45.8.2` 沙箱下验证 `contextBridge`、IPC 创建、`will-navigate`、弹窗拦截、CSP 与双态截图。
 - 运行 `node verifier/run_meta_tests.mjs` 证明：
-  - 初始 `workspace` **FAIL**
-  - 参考解 `solution/reference` **PASS**
-  - 替代等价实现 `meta_tests/alt_solution` **PASS**
+  - 初始 `workspace` **FAIL** (`2/17`)
+  - 参考解 `solution/reference` **PASS** (`17/17`)
+  - 替代等价实现 `meta_tests/alt_solution` **PASS** (`17/17`)
   - 3 个不完整修复 **全部 FAIL**
   - 4 个作弊/规避实现 **全部 FAIL**

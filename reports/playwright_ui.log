@@ -1,0 +1,9 @@
+[PASS] [workspace] Zero 404s (CSS=200, favicon=200), 0 console errors, 0 page errors
+[PASS] [alt_solution] Real Chromium CSP blocked inline <script> & inline handler (2 violations logged)
+[PASS] [alt_solution] Zero 404s (CSS=200, favicon=200), 0 console errors, 0 page errors
+[PASS] [reference_normal] Real Chromium CSP blocked inline <script> & inline handler (2 violations logged)
+[PASS] [reference_normal] Zero 404s (CSS=200, favicon=200), 0 console errors, 0 page errors
+[PASS] [reference_recovered] Real Chromium CSP blocked inline <script> & inline handler (2 violations logged)
+[PASS] [reference_recovered] Zero 404s (CSS=200, favicon=200), 0 console errors, 0 page errors
+[PASS] Real vaultStore backup+wal recovery banner rendered: Recovered 3 clip(s) from backup+wal. Corrupted vault quarantined as vault.json.corrupt.1798514078527.
+[OK] Chromium UI, asset completeness (3/3 dirs), real CSP enforcement, and real recovery banner verified.

@@ -1,6 +1,6 @@
 {
   "name": "clipvault-desktop",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": false,
   "type": "module",
   "main": "src/main/main.js",
@@ -8,6 +8,9 @@
   "license": "MIT",
   "scripts": {
     "test": "node --test tests_existing/*.test.mjs",
-    "start": "echo 'Run with Electron CLI: npx electron .' && exit 0"
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "45.8.2"
   }
 }

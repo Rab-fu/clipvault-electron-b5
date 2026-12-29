@@ -1,5 +1,7 @@
 /**
- * Safe export/import path confinement blocking traversal, prefix spoof, null bytes, and symlinks.
+ * Safe export/import path confinement using lstat + segment-by-segment verification
+ * + realpathSync checks. Blocks traversal (..), prefix spoof (/tmp/safe-evil),
+ * null bytes, absolute paths, existing symlink escapes, AND dangling symlink escapes.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -15,6 +17,35 @@ function isWithinRoot(root, candidate) {
   return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
+function resolveLinkTargetSafe(linkPath, parentDir, realRoot, depth = 0) {
+  if (depth > 8) {
+    throw makeEscapeError('Symlink nesting limit exceeded');
+  }
+  const rawTarget = fs.readlinkSync(linkPath);
+  const resolvedTarget = path.resolve(parentDir, rawTarget);
+  if (resolvedTarget !== realRoot && !isWithinRoot(realRoot, resolvedTarget)) {
+    throw makeEscapeError('Symlink target escapes allowed export root');
+  }
+  let stat;
+  try {
+    stat = fs.lstatSync(resolvedTarget);
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      // Dangling symlink (even inside root) is rejected to prevent TOCTOU/link-creation escapes
+      throw makeEscapeError('Dangling symlink is forbidden in export path');
+    }
+    throw makeEscapeError(`Unable to inspect symlink target: ${err?.message || err}`);
+  }
+  if (stat.isSymbolicLink()) {
+    return resolveLinkTargetSafe(resolvedTarget, path.dirname(resolvedTarget), realRoot, depth + 1);
+  }
+  const realTarget = fs.realpathSync(resolvedTarget);
+  if (realTarget !== realRoot && !isWithinRoot(realRoot, realTarget)) {
+    throw makeEscapeError('Resolved symlink escapes allowed export root');
+  }
+  return realTarget;
+}
+
 export function resolveSafeExportPath(allowedRoot, requestedPath) {
   if (typeof requestedPath !== 'string' || !requestedPath.trim()) {
     throw makeEscapeError('Invalid export path');
@@ -28,23 +59,48 @@ export function resolveSafeExportPath(allowedRoot, requestedPath) {
 
   fs.mkdirSync(allowedRoot, { recursive: true });
   const realRoot = fs.realpathSync(path.resolve(allowedRoot));
-  const candidate = path.resolve(realRoot, requestedPath);
 
-  if (!isWithinRoot(realRoot, candidate)) {
-    throw makeEscapeError('Export path escapes allowed root');
+  // Normalize segments and reject root escapes at every step
+  const rawSegments = requestedPath.split(/[\\/]+/).filter((seg) => seg.length > 0 && seg !== '.');
+  if (rawSegments.length === 0) {
+    throw makeEscapeError('Export path must reference a file inside root');
   }
 
-  // Check deepest existing ancestor (or candidate itself) against symlink escapes
-  let checkPath = candidate;
-  while (!fs.existsSync(checkPath)) {
-    const parent = path.dirname(checkPath);
-    if (parent === checkPath) break;
-    checkPath = parent;
-  }
-  const realCheck = fs.realpathSync(checkPath);
-  if (realCheck !== realRoot && !isWithinRoot(realRoot, realCheck)) {
-    throw makeEscapeError('Symlink escapes allowed export root');
+  let current = realRoot;
+  for (const seg of rawSegments) {
+    const next = path.resolve(current, seg);
+    if (next === realRoot || !isWithinRoot(realRoot, next)) {
+      throw makeEscapeError('Export path escapes allowed root');
+    }
+
+    let lstat = null;
+    try {
+      lstat = fs.lstatSync(next);
+    } catch (err) {
+      if (err?.code !== 'ENOENT') {
+        throw makeEscapeError(`Failed to inspect export path segment: ${err?.message || err}`);
+      }
+    }
+
+    if (lstat) {
+      if (lstat.isSymbolicLink()) {
+        // Check symlink target via lstat + readlink + realpath — strictly reject dangling or escaping links
+        const resolved = resolveLinkTargetSafe(next, current, realRoot);
+        current = resolved;
+        continue;
+      }
+      const realNext = fs.realpathSync(next);
+      if (realNext !== realRoot && !isWithinRoot(realRoot, realNext)) {
+        throw makeEscapeError('Export path segment escapes allowed root');
+      }
+      current = realNext;
+    } else {
+      current = next;
+    }
   }
 
-  return candidate;
+  if (current === realRoot || !isWithinRoot(realRoot, current)) {
+    throw makeEscapeError('Final export path escapes allowed root');
+  }
+  return current;
 }

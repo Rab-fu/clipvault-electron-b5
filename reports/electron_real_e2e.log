@@ -1,0 +1,19 @@
+[apply_solution.sh] Applied reference solution to /tmp/tmp.UYtd9nzMuj
+=== 1. Real Electron (normal state) ===
+[138962:1229/031413.166534:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[138962:1229/031413.175846:ERROR:dbus/object_proxy.cc:589] Failed to call method: org.freedesktop.DBus.NameHasOwner: object_path= /org/freedesktop/DBus: unknown error type: 
+[138962:1229/031413.178914:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[138962:1229/031413.180008:ERROR:dbus/object_proxy.cc:589] Failed to call method: org.freedesktop.DBus.NameHasOwner: object_path= /org/freedesktop/DBus: unknown error type: 
+[138962:1229/031413.239225:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+=== 2. Seed REAL corrupted vault.json + valid backup + pending WAL ===
+=== 3. Real Electron (recovered state) ===
+[139082:1229/031415.205403:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[139082:1229/031415.214565:ERROR:dbus/object_proxy.cc:589] Failed to call method: org.freedesktop.DBus.NameHasOwner: object_path= /org/freedesktop/DBus: unknown error type: 
+[139082:1229/031415.214770:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+[139082:1229/031415.220313:ERROR:dbus/object_proxy.cc:589] Failed to call method: org.freedesktop.DBus.NameHasOwner: object_path= /org/freedesktop/DBus: unknown error type: 
+[139082:1229/031415.283982:ERROR:dbus/bus.cc:406] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")
+=== 4. Assert real Electron probe results ===
+[PASS] Real Electron normal v45.8.2 (Chrome 156.0.8078.159) before=3 after=4 willNavBlocked=true navEvents=1 popupBlocked=true
+[PASS] Real Electron recovered v45.8.2 (Chrome 156.0.8078.159) before=3 after=4 willNavBlocked=true navEvents=1 popupBlocked=true
+[PASS] Real Electron recovery banner verified: Recovered 3 clip(s) from backup+wal. Corrupted vault quarantined as vault.json.corrupt.1798514055223.
+[OK] Real Electron E2E verification PASSED.

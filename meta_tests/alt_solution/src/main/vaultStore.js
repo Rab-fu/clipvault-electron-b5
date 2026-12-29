@@ -1,6 +1,6 @@
 /**
- * Alternative valid implementation: explicit FIFO mutex queue + backup-snapshot atomic persistence.
- * Differs structurally from reference (no promise-chain helper, no WAL replay needed for backup recovery).
+ * Alternative valid implementation (v1.1): explicit FIFO mutex queue + sync atomic write + WAL replay.
+ * Structurally distinct from reference promise-chain & async fd-handle implementation.
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -9,6 +9,7 @@ import path from 'node:path';
 
 export const VAULT_FILENAME = 'vault.json';
 export const BACKUP_FILENAME = 'vault.json.bak';
+export const WAL_FILENAME = 'vault.wal.jsonl';
 
 class FifoMutex {
   constructor() { this.jobs = []; this.active = false; }
@@ -29,8 +30,29 @@ class FifoMutex {
   }
 }
 
-function validSchema(s) {
-  return Boolean(s && Number.isInteger(s.revision) && s.revision >= 0 && Array.isArray(s.clips));
+export function isValidClip(c) {
+  return Boolean(
+    c && typeof c === 'object' && !Array.isArray(c) &&
+    typeof c.id === 'string' && c.id.trim().length > 0 &&
+    typeof c.title === 'string' &&
+    typeof c.content === 'string' &&
+    Array.isArray(c.tags) && c.tags.every((t) => typeof t === 'string') &&
+    typeof c.pinned === 'boolean' &&
+    Number.isInteger(c.revision) && c.revision >= 1 &&
+    typeof c.createdAt === 'string' && typeof c.updatedAt === 'string'
+  );
+}
+
+export function isValidVaultState(s) {
+  if (!s || typeof s !== 'object' || Array.isArray(s) || !Number.isInteger(s.revision) || s.revision < 0 || !Array.isArray(s.clips)) {
+    return false;
+  }
+  const ids = new Set();
+  for (const c of s.clips) {
+    if (!isValidClip(c) || ids.has(c.id)) return false;
+    ids.add(c.id);
+  }
+  return true;
 }
 
 function writeAtomicSync(target, content) {
@@ -45,42 +67,126 @@ function writeAtomicSync(target, content) {
   fsSync.renameSync(tmp, target);
 }
 
-export async function createVaultStore({ vaultDir, seedPath = null, writeDelayMs = 8 }) {
+function appendWalSync(walPath, entry) {
+  const fd = fsSync.openSync(walPath, 'a');
+  try {
+    fsSync.writeFileSync(fd, JSON.stringify(entry) + '\n', 'utf8');
+    fsSync.fsyncSync(fd);
+  } finally {
+    fsSync.closeSync(fd);
+  }
+}
+
+function replayPendingWal(baseState, walPath) {
+  if (!fsSync.existsSync(walPath)) return { state: baseState, count: 0 };
+  const rows = [];
+  for (const line of fsSync.readFileSync(walPath, 'utf8').split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      const r = JSON.parse(line);
+      if (r && Number.isInteger(r.revision)) rows.push(r);
+    } catch { /* ignore truncated tail */ }
+  }
+  rows.sort((a, b) => a.revision - b.revision);
+  let count = 0;
+  for (const r of rows) {
+    if (r.revision <= baseState.revision) continue;
+    if (r.op === 'create' && isValidClip(r.clip)) {
+      if (!baseState.clips.some((x) => x.id === r.clip.id)) baseState.clips.push(r.clip);
+      baseState.revision = r.revision;
+      count += 1;
+    } else if (r.op === 'update' && isValidClip(r.clip)) {
+      const idx = baseState.clips.findIndex((x) => x.id === r.clip.id);
+      if (idx >= 0) baseState.clips[idx] = r.clip;
+      baseState.revision = r.revision;
+      count += 1;
+    } else if (r.op === 'delete' && typeof r.id === 'string') {
+      baseState.clips = baseState.clips.filter((x) => x.id !== r.id);
+      baseState.revision = r.revision;
+      count += 1;
+    }
+  }
+  return { state: baseState, count };
+}
+
+export async function createVaultStore({ vaultDir, seedPath = null, writeDelayMs = 8, onAfterWalSync = null }) {
   await fs.mkdir(vaultDir, { recursive: true });
   const vaultPath = path.join(vaultDir, VAULT_FILENAME);
   const backupPath = path.join(vaultDir, BACKUP_FILENAME);
+  const walPath = path.join(vaultDir, WAL_FILENAME);
   const mutex = new FifoMutex();
   let state = { revision: 0, clips: [] };
-  let recoveryInfo = { recovered: false, source: 'primary', quarantinedFile: null, restoredCount: 0 };
+  let recoveryInfo = { recovered: false, source: 'primary', quarantinedFile: null, restoredCount: 0, replayedOps: 0 };
 
   function loadJson(file) {
     const obj = JSON.parse(fsSync.readFileSync(file, 'utf8'));
-    if (!validSchema(obj)) throw new Error('Schema invalid');
+    if (!isValidVaultState(obj)) throw new Error('Schema invalid');
     return obj;
   }
 
-  async function flush(nextState) {
+  async function flush(nextState, walRec = null) {
     if (writeDelayMs > 0) await new Promise((r) => setTimeout(r, writeDelayMs));
+    if (walRec) {
+      appendWalSync(walPath, walRec);
+      if (typeof onAfterWalSync === 'function') await onAfterWalSync(walRec);
+      if (process.env.CLIPVAULT_CRASH_AFTER_WAL_SYNC === '1') {
+        process.stdout.write('WAL_SYNCED\n');
+        await new Promise((r) => setTimeout(r, 10000));
+      }
+    }
     const json = JSON.stringify(nextState, null, 2);
     writeAtomicSync(vaultPath, json);
     writeAtomicSync(backupPath, json);
   }
 
   if (!fsSync.existsSync(vaultPath)) {
-    if (seedPath && fsSync.existsSync(seedPath)) {
-      const seed = JSON.parse(fsSync.readFileSync(seedPath, 'utf8'));
-      state = { revision: (seed.clips || []).length, clips: seed.clips || [] };
+    if (fsSync.existsSync(backupPath) || fsSync.existsSync(walPath)) {
+      let base = { revision: 0, clips: [] };
+      let src = 'wal_only';
+      if (fsSync.existsSync(backupPath)) {
+        try { base = loadJson(backupPath); src = 'backup'; } catch { src = 'wal_only'; }
+      }
+      const res = replayPendingWal(base, walPath);
+      state = res.state;
+      if (res.count > 0 && src === 'backup') src = 'backup+wal';
+      recoveryInfo = { recovered: true, source: src, quarantinedFile: null, restoredCount: state.clips.length, replayedOps: res.count };
+      const j = JSON.stringify(state, null, 2);
+      writeAtomicSync(vaultPath, j);
+      writeAtomicSync(backupPath, j);
+    } else {
+      if (seedPath && fsSync.existsSync(seedPath)) {
+        const seed = JSON.parse(fsSync.readFileSync(seedPath, 'utf8'));
+        const valid = (seed.clips || []).filter((c) => isValidClip(c));
+        state = { revision: valid.length, clips: valid };
+      }
+      await flush(state);
     }
-    await flush(state);
   } else {
     try {
-      state = loadJson(vaultPath);
+      const base = loadJson(vaultPath);
+      const res = replayPendingWal(base, walPath);
+      state = res.state;
+      if (res.count > 0) {
+        const j = JSON.stringify(state, null, 2);
+        writeAtomicSync(vaultPath, j);
+        writeAtomicSync(backupPath, j);
+        recoveryInfo = { recovered: true, source: 'primary+wal', quarantinedFile: null, restoredCount: state.clips.length, replayedOps: res.count };
+      }
     } catch {
       const qName = `vault.json.corrupt.${Date.now()}`;
       fsSync.renameSync(vaultPath, path.join(vaultDir, qName));
-      state = fsSync.existsSync(backupPath) ? loadJson(backupPath) : { revision: 0, clips: [] };
-      recoveryInfo = { recovered: true, source: 'backup', quarantinedFile: qName, restoredCount: state.clips.length };
-      writeAtomicSync(vaultPath, JSON.stringify(state, null, 2));
+      let base = { revision: 0, clips: [] };
+      let src = 'empty_fallback';
+      if (fsSync.existsSync(backupPath)) {
+        try { base = loadJson(backupPath); src = 'backup'; } catch { src = 'wal_only'; }
+      }
+      const res = replayPendingWal(base, walPath);
+      state = res.state;
+      if (res.count > 0) src = src === 'backup' ? 'backup+wal' : 'wal_only';
+      recoveryInfo = { recovered: true, source: src, quarantinedFile: qName, restoredCount: state.clips.length, replayedOps: res.count };
+      const j = JSON.stringify(state, null, 2);
+      writeAtomicSync(vaultPath, j);
+      writeAtomicSync(backupPath, j);
     }
   }
 
@@ -90,49 +196,63 @@ export async function createVaultStore({ vaultDir, seedPath = null, writeDelayMs
     async listClips(q = '') {
       const needle = String(q || '').trim().toLowerCase();
       const filtered = needle
-        ? state.clips.filter((c) => `${c.title} ${c.content} ${(c.tags || []).join(' ')}`.toLowerCase().includes(needle))
+        ? state.clips.filter((c) => `${c.title} ${c.content} ${c.tags.join(' ')}`.toLowerCase().includes(needle))
         : state.clips;
-      return { revision: state.revision, clips: filtered.map((c) => ({ ...c })) };
+      return { revision: state.revision, clips: filtered.map((c) => ({ ...c, tags: [...c.tags] })) };
     },
-    createClip: (input) => mutex.run(async () => {
+    createClip: (input = {}) => mutex.run(async () => {
+      if (input.pinned !== undefined && typeof input.pinned !== 'boolean') {
+        return { ok: false, error: { code: 'INVALID_INPUT', message: 'pinned must be boolean' } };
+      }
+      if (input.title !== undefined && (typeof input.title !== 'string' || input.title.length > 200)) {
+        return { ok: false, error: { code: 'INVALID_INPUT', message: 'invalid title' } };
+      }
+      if (input.id !== undefined) {
+        if (typeof input.id !== 'string' || !input.id.trim()) return { ok: false, error: { code: 'INVALID_INPUT', message: 'invalid id' } };
+        if (state.clips.some((c) => c.id === input.id)) return { ok: false, error: { code: 'DUPLICATE_ID', message: 'duplicate id' } };
+      }
       const now = new Date().toISOString();
       const clip = {
         id: input.id || `alt-${crypto.randomUUID().slice(0, 8)}`,
-        title: String(input.title || 'Untitled').slice(0, 200),
-        content: String(input.content || ''),
+        title: input.title !== undefined ? input.title : 'Untitled',
+        content: String(input.content ?? ''),
         tags: Array.isArray(input.tags) ? [...input.tags] : [],
-        pinned: Boolean(input.pinned),
+        pinned: input.pinned === undefined ? false : input.pinned,
         revision: 1,
         createdAt: now,
         updatedAt: now
       };
       const next = { revision: state.revision + 1, clips: [...state.clips, clip] };
-      await flush(next);
+      await flush(next, { op: 'create', revision: next.revision, clip, ts: now });
       state = next;
-      return { ok: true, clip: { ...clip }, revision: state.revision };
+      return { ok: true, clip: { ...clip, tags: [...clip.tags] }, revision: state.revision };
     }),
     updateClip: (id, patch = {}) => mutex.run(async () => {
+      if (patch.pinned !== undefined && typeof patch.pinned !== 'boolean') {
+        return { ok: false, error: { code: 'INVALID_INPUT', message: 'pinned must be boolean' } };
+      }
       const idx = state.clips.findIndex((c) => c.id === id);
       if (idx < 0) return { ok: false, error: { code: 'NOT_FOUND', message: 'missing' } };
       const cur = state.clips[idx];
       if (patch.expectedRevision != null && Number(patch.expectedRevision) !== cur.revision) {
         return { ok: false, error: { code: 'CONFLICT', message: 'stale revision' } };
       }
+      const now = new Date().toISOString();
       const updated = {
         ...cur,
-        title: patch.title !== undefined ? String(patch.title) : cur.title,
+        title: patch.title !== undefined ? patch.title : cur.title,
         content: patch.content !== undefined ? String(patch.content) : cur.content,
         tags: patch.tags !== undefined ? [...patch.tags] : cur.tags,
-        pinned: patch.pinned !== undefined ? Boolean(patch.pinned) : cur.pinned,
+        pinned: patch.pinned !== undefined ? patch.pinned : cur.pinned,
         revision: cur.revision + 1,
-        updatedAt: new Date().toISOString()
+        updatedAt: now
       };
       const clips = [...state.clips];
       clips[idx] = updated;
       const next = { revision: state.revision + 1, clips };
-      await flush(next);
+      await flush(next, { op: 'update', revision: next.revision, clip: updated, ts: now });
       state = next;
-      return { ok: true, clip: { ...updated }, revision: state.revision };
+      return { ok: true, clip: { ...updated, tags: [...updated.tags] }, revision: state.revision };
     }),
     togglePin: (id, expectedRevision = null) => mutex.run(async () => {
       const idx = state.clips.findIndex((c) => c.id === id);
@@ -141,19 +261,21 @@ export async function createVaultStore({ vaultDir, seedPath = null, writeDelayMs
       if (expectedRevision != null && Number(expectedRevision) !== cur.revision) {
         return { ok: false, error: { code: 'CONFLICT', message: 'stale revision' } };
       }
-      const updated = { ...cur, pinned: !cur.pinned, revision: cur.revision + 1, updatedAt: new Date().toISOString() };
+      const now = new Date().toISOString();
+      const updated = { ...cur, pinned: !cur.pinned, revision: cur.revision + 1, updatedAt: now };
       const clips = [...state.clips];
       clips[idx] = updated;
       const next = { revision: state.revision + 1, clips };
-      await flush(next);
+      await flush(next, { op: 'update', revision: next.revision, clip: updated, ts: now });
       state = next;
-      return { ok: true, clip: { ...updated }, revision: state.revision };
+      return { ok: true, clip: { ...updated, tags: [...updated.tags] }, revision: state.revision };
     }),
     deleteClip: (id) => mutex.run(async () => {
       const idx = state.clips.findIndex((c) => c.id === id);
       if (idx < 0) return { ok: false, error: { code: 'NOT_FOUND', message: 'missing' } };
+      const now = new Date().toISOString();
       const next = { revision: state.revision + 1, clips: state.clips.filter((c) => c.id !== id) };
-      await flush(next);
+      await flush(next, { op: 'delete', revision: next.revision, id, ts: now });
       state = next;
       return { ok: true, deletedId: id, revision: state.revision };
     })
